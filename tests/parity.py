@@ -34,7 +34,8 @@ CASES_DIR = ROOT / "fixtures" / "cases"
 DEFAULT_BINARY = ROOT / ".build" / "wicks"
 RELATIVE_TOLERANCE = 1e-9
 # Values this close to zero are compared absolutely: a relative error means nothing there.
-ABSOLUTE_FLOOR = 1e-9
+# With RELATIVE_TOLERANCE this allows a 1e-15 difference, a few rounding steps around 0.0.
+ABSOLUTE_FLOOR = 1e-6
 CLI_TIMEOUT_SECONDS = 300
 DEFAULT_SHOWN_DIFFERENCES = 5
 

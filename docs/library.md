@@ -12,7 +12,7 @@ It is built and tested with Blood 0.0.28.
 ## Add the package
 
 ```bash
-blood pkg add github:psyb0t/blood-wicks@v0.1.0 --path wicks
+blood pkg add github:psyb0t/blood-wicks@v0.1.1 --path wicks
 ```
 
 ## Example

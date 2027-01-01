@@ -28,7 +28,7 @@ curl -s http://localhost:8000/health
 ```json
 {
   "ok": true,
-  "version": "0.1.0"
+  "version": "0.1.1"
 }
 ```
 

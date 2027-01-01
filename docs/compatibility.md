@@ -27,9 +27,9 @@ blood-wicks is a port of [wickworks](https://github.com/psyb0t/docker-wickworks)
 
 The repository runs wickworks v0.9.0 next to blood-wicks and compares them on seven sets of bars. Six are real market data (EURUSD, BTCUSD, US500, XAUUSD and BTCUSDT) and one is a copy of a EURUSD set with a flat stretch added, to exercise bars with no range.
 
-| Check | What it compares | Result for 0.1.0 |
+| Check | What it compares | Result for 0.1.1 |
 | --- | --- | --- |
-| Outputs | Every indicator case on every bar set, with numbers within a relative tolerance of 1e-9 | 2079 checks, 0 failed |
+| Outputs | Every indicator case on every bar set, with numbers within a relative tolerance of 1e-9, or within 1e-15 for values below 1e-6 | 2079 checks, 0 failed |
 | Errors | Refused requests and the minimum bar counts | 546 cases and 144 bar requirements, 0 failed |
 | Server | REST and MCP answers to the same requests, including 422 bodies, MCP error texts and the documentation pages | 192 cases, 0 failed |
 

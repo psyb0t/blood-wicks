@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.1 (2027-01-01)
+
+The first published release. The v0.1.0 tag exists, but its release pipeline stopped at the output parity check, so no image, package or registry entry was published for it. v0.1.1 has the same server, library and outputs as v0.1.0.
+
+### Fixed
+
+- The output parity check compares values below 1e-6 within an absolute 1e-15 instead of 1e-18. The old limit failed `squeeze` values that differ from wickworks only by rounding noise around zero, such as -2.6e-16 against 2.2e-16. Every other value is still compared with a relative tolerance of 1e-9.
+- The repository ships `AGENTS.md`, the contributor guide that `CLAUDE.md` links to.
+
 ## v0.1.0 (2027-01-01)
 
 First release. A port of wickworks v0.9.0 to Blood.

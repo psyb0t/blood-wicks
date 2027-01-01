@@ -1,6 +1,6 @@
 {
   "name": "blood-wicks",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Technical indicators and Smart Money Concepts objects from OHLCV candlestick bars, served over REST and MCP by a self-hosted blood-wicks server.",
   "author": { "name": "psyb0t", "url": "https://github.com/psyb0t" },
   "homepage": "https://github.com/psyb0t/blood-wicks",

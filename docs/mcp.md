@@ -56,12 +56,12 @@ curl -s http://localhost:8000/mcp \
     "content": [
       {
         "type": "text",
-        "text": "{\n  \"ok\": true,\n  \"version\": \"0.1.0\"\n}"
+        "text": "{\n  \"ok\": true,\n  \"version\": \"0.1.1\"\n}"
       }
     ],
     "structuredContent": {
       "ok": true,
-      "version": "0.1.0"
+      "version": "0.1.1"
     },
     "isError": false
   },
