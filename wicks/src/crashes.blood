@@ -1,0 +1,274 @@
+namespace wicks
+
+// Requests that pass wickworks' checks but make its indicator code raise. Its REST server
+// answers them with HTTP 500 and its MCP tool with the exception's text. blood-wicks could
+// compute most of them, but refuses them the way wickworks does, with the same text.
+
+/// CRASH_KAMA_MIN_BARS: from this many bars on, kama with length 1 raises in pandas-ta.
+priv const CRASH_KAMA_MIN_BARS: u64 = 30
+/// CRASH_HMA_MIN_BARS and CRASH_HMA_MAX_BARS bound the bar counts at which hma with length 1
+/// raises in pandas-ta.
+priv const CRASH_HMA_MIN_BARS: u64 = 3
+priv const CRASH_HMA_MAX_BARS: u64 = 9
+/// CRASH_MIN_SWING_LENGTH is 2^62: wickworks doubles the swing length into a C long.
+priv const CRASH_MIN_SWING_LENGTH: u64 = 4_611_686_018_427_387_904
+/// CRASH_SINGLE_BAR: on one bar wickworks' VWAP returns nothing, and the code reading it raises.
+priv const CRASH_SINGLE_BAR: u64 = 1
+/// CRASH_STOCH_K and CRASH_STOCH_SMOOTH_K are pandas-ta's stoch defaults for `k` and `smooth_k`.
+priv const CRASH_STOCH_K: u64 = 14
+priv const CRASH_STOCH_SMOOTH_K: u64 = 3
+
+priv const CRASH_SWMA_TEXT: str = "unsupported operand type(s) for *: 'NoneType' and 'float'"
+priv const CRASH_FWMA_TEXT: str = "shapes (2,) and (1,) not aligned: 2 (dim 0) != 1 (dim 0)"
+priv const CRASH_HMA_TEXT: str = "unsupported operand type(s) for *: 'int' and 'NoneType'"
+priv const CRASH_VWAP_BANDS_TEXT: str = "'NoneType' object has no attribute 'to_numpy'"
+priv const CRASH_ANALYSIS_TEXT: str = "'NoneType' object has no attribute 'values'"
+priv const CRASH_C_LONG_TEXT: str = "Python int too large to convert to C long"
+/// CRASH_INT_TO_FLOAT_TEXT is Python's OverflowError for float() of a huge int.
+pub const CRASH_INT_TO_FLOAT_TEXT: str = "int too large to convert to float"
+/// CRASH_INFINITY_TO_INT_TEXT is Python's OverflowError for int() of an infinity.
+pub const CRASH_INFINITY_TO_INT_TEXT: str = "cannot convert float infinity to integer"
+
+/// CRASH_LIMB is the base of the decimal big integers below: nine digits a limb.
+priv const CRASH_LIMB: u64 = 1_000_000_000
+priv const CRASH_LIMB_DIGITS: u64 = 9
+/// CRASH_EXACT_FLOAT is 2^53: below it every whole f64 converts to u64 exactly.
+priv const CRASH_EXACT_FLOAT: f64 = 9007199254740992.0
+/// CRASH_NANOSECOND_ZEROS turns seconds into the nanoseconds pandas prints.
+priv const CRASH_NANOSECOND_ZEROS: str = "000000000"
+
+/// crash_is_one reports whether the parameter under `names` is given as 1. An absent parameter
+/// takes a default that is never 1.
+priv fn crash_is_one(params: std.json.Value, names: [str]) -> bool {
+    param_u64(params, names, 0) == 1
+}
+
+/// crash_has_bands reports whether a vwap spec asks for bands.
+priv fn crash_has_bands(params: std.json.Value) -> bool {
+    let .Some(value) = param(params, ["bands"]) else { return false }
+    if value.as_bool() is .Some(on) { return on }
+    value.is_array()
+}
+
+/// crash_length_mismatch is pandas' error for assigning an empty result to a frame of `index`
+/// rows.
+priv fn crash_length_mismatch(index: u64) -> str {
+    "Length of values (0) does not match length of index ($index)"
+}
+
+/// crash_big_mul_add sets `a` to `a * m + add`, both below CRASH_LIMB.
+priv fn crash_big_mul_add(mut a: Vec<u64>, m: u64, add: u64) {
+    let carry = add
+    for i in 0..a.len() {
+        let v = a[i] * m + carry
+        a[i] = v % CRASH_LIMB
+        carry = v / CRASH_LIMB
+    }
+    while carry > 0 {
+        a.push(carry % CRASH_LIMB)
+        carry = carry / CRASH_LIMB
+    }
+}
+
+/// crash_big_add adds `b` to `a`.
+priv fn crash_big_add(mut a: Vec<u64>, b: [u64]) {
+    while a.len() < b.len() { a.push(0) }
+    let carry: u64 = 0
+    for i in 0..a.len() {
+        let v = a[i] + carry + (if i < b.len() { b[i] } else { 0 })
+        a[i] = v % CRASH_LIMB
+        carry = v / CRASH_LIMB
+    }
+    if carry > 0 { a.push(carry) }
+}
+
+priv fn crash_big_is_zero(a: [u64]) -> bool {
+    for limb in a {
+        if limb != 0 { return false }
+    }
+    true
+}
+
+/// crash_big_text writes a big integer in decimal.
+priv fn crash_big_text(a: [u64]) -> str {
+    let top = a.len()
+    while top > 1 && a[top - 1] == 0 { top -= 1 }
+    if top == 0 { return "0" }
+    let out = "${a[top - 1]}"
+    let i = top - 1
+    while i > 0 {
+        i -= 1
+        let limb = "${a[i]}"
+        for _ in limb.len()..CRASH_LIMB_DIGITS { out.push("0") }
+        out.push(limb)
+    }
+    out
+}
+
+/// crash_big_of_whole is the exact integer a whole, finite f64 holds.
+priv fn crash_big_of_whole(x: f64) -> Vec<u64> {
+    let halvings: u64 = 0
+    let rest = x
+    while rest >= CRASH_EXACT_FLOAT {
+        rest = rest / 2.0
+        halvings += 1
+    }
+    let a: Vec<u64> = []
+    crash_big_mul_add(mut a, 1, rest.to_u64())
+    for _ in 0..halvings { crash_big_mul_add(mut a, 2, 0) }
+    a
+}
+
+/// crash_digits_into appends the decimal digits of `text`, any Unicode decimal digit, to `a`.
+/// Other characters are skipped.
+priv fn crash_digits_into(mut a: Vec<u64>, text: str) {
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        at += d.len
+        let digit = val_digit_value(d.c)
+        if digit < 10 { crash_big_mul_add(mut a, 10, digit.to_u64()) }
+    }
+}
+
+/// crash_duration_seconds is what wickworks' parse_duration returns for a value it accepts, as
+/// a sign and an exact magnitude.
+priv fn crash_duration_seconds(v: std.json.Value) -> (bool, Vec<u64>) {
+    let total: Vec<u64> = []
+    if v is .Number { value } {
+        let negative = value.text.starts_with("-")
+        if val_is_int_literal(value.text) {
+            crash_digits_into(mut total, value.text)
+            return (negative, total)
+        }
+        let x = pyj_float(v) ?? 0.0
+        return (negative, crash_big_of_whole(std.f64.trunc(std.f64.abs(x))))
+    }
+    let .Some(text) = v.as_str() else { return (false, total) }
+    let stripped = val_strip(text, true)
+    let negative = stripped.starts_with("-")
+    let s = val_duration_body(text)
+    if val_is_py_int(s) {
+        if s.starts_with("-") { negative = !negative }
+        crash_digits_into(mut total, s)
+        return (negative, total)
+    }
+    // Groups of digits, an optional space and a unit: each group adds digits * unit.
+    let group: Vec<u64> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let piece: str = s[at..at + d.len].clone()
+        at += d.len
+        let digit = val_digit_value(d.c)
+        if digit < 10 {
+            crash_big_mul_add(mut group, 10, digit.to_u64())
+            continue
+        }
+        let unit: u64 = match std.text.ascii_lower_str(piece) {
+            "h" => VAL_SECONDS_PER_HOUR,
+            "m" => VAL_SECONDS_PER_MINUTE,
+            "s" => 1,
+            _ => 0,
+        }
+        if unit == 0 { continue }
+        crash_big_mul_add(mut group, unit, 0)
+        crash_big_add(mut total, group.view_of())
+        group = []
+    }
+    (negative, total)
+}
+
+/// crash_offset_text is pandas' OutOfBoundsTimedelta text for the session offset under
+/// `names` when it is too long for a Timedelta, or None.
+priv fn crash_offset_text(params: std.json.Value, names: [str]) -> Option<str> {
+    let .Some(value) = param(params, names) else { return .None }
+    if !val_duration_exceeds_timedelta(value) { return .None }
+    let (negative, seconds) = crash_duration_seconds(value)
+    let sign = if negative && !crash_big_is_zero(seconds.view_of()) { "-" } else { "" }
+    let digits = crash_big_text(seconds.view_of())
+    .Some("seconds=$sign$digits$CRASH_NANOSECOND_ZEROS, milliseconds=0, microseconds=0, nanoseconds=0")
+}
+
+/// wickworks_crash is the text of the exception wickworks raises while computing a spec that
+/// passed validation and the bar check, given `available` bars, or None when it computes it.
+pub fn wickworks_crash(kind: str, params: std.json.Value, available: u64) -> Option<str> {
+    match kind {
+        "sma" | "vwma" | "bbands" | "trima" => {
+            if crash_is_one(params, ["length"]) { return .Some(crash_length_mismatch(available)) }
+        },
+        "swma" => {
+            if crash_is_one(params, ["length"]) { return .Some(CRASH_SWMA_TEXT.clone()) }
+        },
+        "fwma" => {
+            if crash_is_one(params, ["length"]) { return .Some(CRASH_FWMA_TEXT.clone()) }
+        },
+        "kama" => {
+            if crash_is_one(params, ["length"]) && available >= CRASH_KAMA_MIN_BARS {
+                return .Some(crash_length_mismatch(1))
+            }
+        },
+        "hma" => {
+            let short = available >= CRASH_HMA_MIN_BARS && available <= CRASH_HMA_MAX_BARS
+            if crash_is_one(params, ["length"]) && short { return .Some(CRASH_HMA_TEXT.clone()) }
+        },
+        "stoch" => {
+            if crash_is_one(params, ["d"]) {
+                let k = param_u64(params, ["k"], CRASH_STOCH_K)
+                let smooth = param_u64(params, ["smoothK", "smooth_k", "smooth"], CRASH_STOCH_SMOOTH_K)
+                return .Some(crash_length_mismatch(available - (k - 1) - (smooth - 1)))
+            }
+        },
+        "stochrsi" => {
+            if crash_is_one(params, ["k"]) || crash_is_one(params, ["d"]) {
+                return .Some(crash_length_mismatch(available))
+            }
+        },
+        "squeeze" => {
+            if crash_is_one(params, ["bbLength", "bb_length"]) || crash_is_one(params, ["kcLength", "kc_length"]) {
+                return .Some(crash_length_mismatch(available))
+            }
+        },
+        "vwap" => {
+            if crash_offset_text(params, ["sessionOffset", "session_offset"]) is .Some(text) { return .Some(text) }
+            if available == CRASH_SINGLE_BAR && crash_has_bands(params) {
+                return .Some(CRASH_VWAP_BANDS_TEXT.clone())
+            }
+        },
+        "levels" | "position" | "slope" => {
+            if available == CRASH_SINGLE_BAR { return .Some(CRASH_ANALYSIS_TEXT.clone()) }
+            return crash_offset_text(params, ["vwapSessionOffset", "vwap_session_offset"])
+        },
+        "orderBlocks" | "fvg" | "fvgs" | "bosChoch" | "swingLevels" | "srLevels" | "recentRange"
+        | "price" | "momentum" | "volume" => {
+            if available == CRASH_SINGLE_BAR { return .Some(CRASH_ANALYSIS_TEXT.clone()) }
+        },
+        "liquidity" | "retracements" => {
+            if param_u64(params, ["swingLength", "swing_length"], 0) >= CRASH_MIN_SWING_LENGTH {
+                return .Some(CRASH_C_LONG_TEXT.clone())
+            }
+        },
+        _ => {},
+    }
+    .None
+}
+
+test "length 1 crashes the averages wickworks runs through pandas-ta" {
+    let one = std.json.Value.parse("{\"length\":1}") catch { std.json.Bad { .. } => return }
+    let two = std.json.Value.parse("{\"length\":2}") catch { std.json.Bad { .. } => return }
+    assert wickworks_crash("sma", one, 500) == .Some("Length of values (0) does not match length of index (500)")
+    assert wickworks_crash("sma", two, 500) is .None
+    assert wickworks_crash("kama", one, 29) is .None
+    assert wickworks_crash("kama", one, 30) == .Some("Length of values (0) does not match length of index (1)")
+    assert wickworks_crash("hma", one, 9) is .Some(_)
+    assert wickworks_crash("hma", one, 10) is .None
+}
+
+test "offsets past a Timedelta print their exact nanoseconds" {
+    let int_offset = std.json.Value.parse("{\"sessionOffset\":-9223372037}") catch { std.json.Bad { .. } => return }
+    assert wickworks_crash("vwap", int_offset, 100) == .Some("seconds=-9223372037000000000, milliseconds=0, microseconds=0, nanoseconds=0")
+    let hours = std.json.Value.parse("{\"sessionOffset\":\"2562048h\"}") catch { std.json.Bad { .. } => return }
+    assert wickworks_crash("vwap", hours, 100) == .Some("seconds=9223372800000000000, milliseconds=0, microseconds=0, nanoseconds=0")
+    let float_offset = std.json.Value.parse("{\"sessionOffset\":1e20}") catch { std.json.Bad { .. } => return }
+    assert wickworks_crash("vwap", float_offset, 100) == .Some("seconds=100000000000000000000000000000, milliseconds=0, microseconds=0, nanoseconds=0")
+}

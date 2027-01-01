@@ -1,0 +1,44 @@
+namespace wicks
+
+test "mo rolling extreme index keeps the latest tie" {
+    let x: Vec<f64> = [3.0, 1.0, 3.0, 2.0, 0.0]
+    let at = mo_rolling_extreme_index(x, 3, true)
+    assert at[0] == 0 && at[2] == 2 && at[4] == 2
+}
+
+test "mo rolling extreme waits for its minimum of present values" {
+    let x: Vec<f64> = [NA, 4.0, 2.0, 5.0]
+    let low = mo_rolling_extreme(x, 2, 2, false)
+    assert is_na(low[0]) && is_na(low[1])
+    assert low[2] == 2.0 && low[3] == 2.0
+}
+
+test "mo pairwise sum covers the recursive split" {
+    let x: Vec<f64> = Vec.filled(300, 1.0)
+    assert mo_pairwise_sum(x) == 300.0
+}
+
+test "mo dot sums wide blocks, narrow blocks and the tail" {
+    let x: Vec<f64> = Vec.filled(55, 2.0)
+    assert mo_dot(x, 1, 3, 1.0) == 6.0
+    assert mo_dot(x, 0, 55, 1.0) == 110.0
+}
+
+test "mo convolved sma leaves a window with a missing value missing" {
+    let x: Vec<f64> = [NA, 2.0, 4.0]
+    let s = mo_convolved_sma(x, 2)
+    assert is_na(s[0]) && is_na(s[1]) && s[2] == 3.0
+}
+
+test "mo non zero diff shifts every value once any difference is zero" {
+    let x: Vec<f64> = [1.0, 2.0]
+    let y: Vec<f64> = [1.0, 1.0]
+    let d = mo_non_zero_diff(x, y)
+    assert d[0] == std.f64.EPSILON && d[1] == 1.0 + std.f64.EPSILON
+}
+
+test "mo rolling variance is zero for a constant window" {
+    let x: Vec<f64> = [5.0, 5.0, 5.0]
+    let v = mo_rolling_variance(x, 2)
+    assert is_na(v[0]) && v[1] == 0.0 && v[2] == 0.0
+}

@@ -1,0 +1,135 @@
+namespace wicks
+
+/// DEFAULT_MIN_BARS is wickworks' MIN_BARS default: the bars SMC outputs, summaries and types
+/// without their own requirement need.
+pub const DEFAULT_MIN_BARS: u64 = 50
+
+/// Deficit is one requested output that needs more bars than the request has.
+pub struct Deficit {
+    pub key: str
+    pub kind: str
+    pub required: u64
+    pub available: u64
+}
+
+/// COMPUTE_FAILED_MESSAGE is the detail wickworks answers with when its indicator code raises.
+pub const COMPUTE_FAILED_MESSAGE: str = "indicator computation failed"
+
+/// ComputeError is why a parsed request could not be computed. `Internal` marks a request that
+/// makes wickworks' own code raise (HTTP 500 with COMPUTE_FAILED_MESSAGE); its message is the
+/// exception's text, which wickworks' MCP tool shows. Every other variant is a client error
+/// (HTTP 400).
+pub enum ComputeError {
+    Unknown { message: str },
+    Invalid { message: str },
+    InsufficientBars { message: str, available: u64, deficits: Vec<Deficit> },
+    Internal { message: str },
+}
+
+/// Context is what every indicator reads: the bars, the request's labels, and the shared
+/// analysis pass, built at most once per request.
+pub struct Context {
+    pub bars: Bars
+    pub symbol: str
+    pub timeframe: str
+    pub analysis: AnalysisCache
+}
+
+/// compute runs the request's indicators and returns the response JSON: `symbol`, `timeframe`,
+/// `candles`, then one camelCase key per requested output, in request order. Every spec is
+/// checked (type, parameters, bars needed) before anything runs, and every bar deficit is
+/// reported at once. `min_bars` is the requirement of types that have no rule of their own.
+pub fn compute(move req: Request, min_bars: u64) -> str fails { ComputeError } {
+    let available = req.bars.len()
+    let deficits: Vec<Deficit> = []
+    for spec in req.specs {
+        if !is_known(spec.kind) {
+            let message = "unknown indicator type ${val_py_repr(spec.kind)} for output ${val_py_repr(spec.key)}"
+            fail ComputeError.Unknown { message }
+        }
+        validate_params(spec.key, spec.kind, spec.params)?
+        let need = required_bars(spec.kind, spec.params, min_bars)
+        if available < need {
+            deficits.push(Deficit { key: spec.key.clone(), kind: spec.kind.clone(), required: need, available })
+        }
+    }
+    if deficits.len() > 0 {
+        let parts: Vec<str> = []
+        for d in deficits { parts.push("${d.key} (type=${d.kind}) needs ${d.required}") }
+        let message = "insufficient bars: have $available, but: ${std.text.join(parts, ", ")}"
+        fail ComputeError.InsufficientBars { message, available, deficits }
+    }
+    // wickworks runs every spec, including one whose key a later spec overwrites.
+    for spec in req.specs {
+        if wickworks_crash(spec.kind, spec.params, available) is .Some(message) {
+            fail ComputeError.Internal { message }
+        }
+    }
+    let ctx = Context {
+        bars: move req.bars,
+        symbol: req.symbol.clone(),
+        timeframe: req.timeframe.clone(),
+        analysis: AnalysisCache.empty(),
+    }
+    let w = JsonWriter.new()
+    w.begin_object()
+    for field in val_response_fields(req.specs.view_of()) {
+        match field.source {
+            .Symbol => {
+                w.key(field.name)
+                w.string(req.symbol)
+            },
+            .Timeframe => {
+                w.key(field.name)
+                w.string(req.timeframe)
+            },
+            .Candles => {
+                w.key(field.name)
+                w.integer(available.to_i64())
+            },
+            .Output { index } => {
+                w.key(field.name)
+                run_indicator(mut ctx, req.specs[index].kind, req.specs[index].params, mut w)
+            },
+        }
+    }
+    w.end_object()
+    w.out
+}
+
+@derive(Copy)
+priv enum ValSource { Symbol, Timeframe, Candles, Output { index: u64 } }
+
+priv struct ValField {
+    name: str
+    source: ValSource
+}
+
+/// val_response_fields lays out the response keys as wickworks' two dicts do: an output named
+/// like an envelope field replaces its value in place, and keys that are equal once camelCased
+/// keep the first position and the last value.
+priv fn val_response_fields(specs: [Spec]) -> Vec<ValField> {
+    let names: Vec<str> = ["symbol", "timeframe", "candles"]
+    let sources: Vec<ValSource> = [.Symbol, .Timeframe, .Candles]
+    for index in 0..specs.len() {
+        let slot: u64 = match specs[index].key {
+            "symbol" => 0,
+            "timeframe" => 1,
+            "candles" => 2,
+            _ => names.len(),
+        }
+        if slot < names.len() {
+            sources[slot] = .Output { index }
+            continue
+        }
+        names.push(specs[index].key.clone())
+        sources.push(.Output { index })
+    }
+    let camel = Vec.with_capacity<str>(names.len())
+    for i in 0..names.len() { camel.push(snake_to_camel(names[i])) }
+    let fields = Vec.with_capacity<ValField>(names.len())
+    for slot in val_unique(camel.view_of()) {
+        fields.push(ValField { name: camel[slot.first].clone(), source: sources[slot.last] })
+    }
+    fields
+}

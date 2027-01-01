@@ -1,0 +1,23 @@
+namespace wicks
+
+/// run_multi writes the multi-output trend and volatility indicators. It returns false when
+/// `kind` is not one of them.
+pub fn run_multi(mut ctx: Context, kind: str, params: std.json.Value, mut w: JsonWriter) -> bool {
+    match kind {
+        "supertrend" => { supertrend(ctx.bars, params, mut w) }
+        "psar" => { psar(ctx.bars, params, mut w) }
+        "ichimoku" => { ichimoku(ctx.bars, params, mut w) }
+        "aroon" => { aroon(ctx.bars, params, mut w) }
+        "kc" => { kc(ctx.bars, params, mut w) }
+        "vortex" => { vortex(ctx.bars, params, mut w) }
+        "stochrsi" => { stochrsi(ctx.bars, params, mut w) }
+        "kvo" => { kvo(ctx.bars, params, mut w) }
+        "chandelierExit" => { chandelier_exit(ctx.bars, params, mut w) }
+        "fisher" => { fisher(ctx.bars, params, mut w) }
+        "trix" => { trix(ctx.bars, params, mut w) }
+        "tsi" => { tsi(ctx.bars, params, mut w) }
+        "squeeze" => { squeeze(ctx.bars, params, mut w) }
+        _ => { return false }
+    }
+    true
+}

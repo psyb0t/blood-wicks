@@ -1,0 +1,14 @@
+namespace wicks
+
+/// run_events writes the event outputs computed straight from the bars (liquidity, previous
+/// period high and low, sessions, retracements). It returns false when `kind` is not one of them.
+pub fn run_events(mut ctx: Context, kind: str, params: std.json.Value, mut w: JsonWriter) -> bool {
+    match kind {
+        "liquidity" => liquidity(ctx.bars, params, mut w),
+        "previousHighLow" => previousHighLow(ctx.bars, params, mut w),
+        "sessions" => sessions(ctx.bars, params, mut w),
+        "retracements" => retracements(ctx.bars, params, mut w),
+        _ => return false,
+    }
+    true
+}

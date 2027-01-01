@@ -1,0 +1,153 @@
+namespace wicks
+
+/// MA_HMA_SHORT_HALF is the window hma's half-length average uses when `length / 2` is zero:
+/// pandas-ta replaces a zero length with wma's own default.
+const MA_HMA_SHORT_HALF: u64 = 10
+
+const MA_ALMA_SIGMA: f64 = 6.0
+const MA_ALMA_OFFSET: f64 = 0.85
+
+// Every function here returns an empty series where wickworks' response holds `[]` (pandas-ta
+// refuses a series that is too short) and where wickworks itself raises.
+
+/// ma_weighted_window is the dot product of `weights` (oldest bar first) with each full window
+/// of `x`.
+priv fn ma_weighted_window(x: [f64], weights: [f64]) -> Vec<f64> {
+    let n = x.len()
+    let length = weights.len()
+    let out = missing(n)
+    if length == 0 || n < length { return out }
+    for start in 0..n - length + 1 {
+        let window = x[start..start + length]
+        let total = 0.0
+        for j in 0..length { total += weights[j] * window[j] }
+        out[start + length - 1] = total
+    }
+    out
+}
+
+/// ma_normalized divides every weight by their sum.
+priv fn ma_normalized(move weights: Vec<f64>) -> Vec<f64> {
+    let total = ma_sum(weights)
+    for i in 0..weights.len() { weights[i] /= total }
+    weights
+}
+
+/// wma is pandas-ta's `wma`: weights 1, 2, ... length, oldest first.
+pub fn wma(x: [f64], length: u64) -> Vec<f64> {
+    let n = x.len()
+    if length == 0 || n < length { return [] }
+    let ramp: Vec<f64> = []
+    for i in 0..length { ramp.push((i + 1).to_f64()) }
+    let out = ma_weighted_window(x, ramp)
+    let size = length.to_f64()
+    let scale = 2.0 / (size * size + size)
+    for i in 0..n { out[i] *= scale }
+    out
+}
+
+/// hma is pandas-ta's Hull moving average: a wma over sqrt(length) bars of twice the
+/// half-length wma less the full-length wma.
+pub fn hma(close: [f64], length: u64) -> Vec<f64> {
+    let n = close.len()
+    if n < 2 || length > n - 2 { return [] }
+    let half = if length < 2 { MA_HMA_SHORT_HALF } else { length / 2 }
+    if n < half { return [] }
+    let fast = wma(close, half)
+    let slow = wma(close, length)
+    let raw: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0..n { raw.push(2.0 * fast[i] - slow[i]) }
+    wma(raw, std.f64.sqrt(length.to_f64()).to_u64())
+}
+
+/// fwma weighs each window by the Fibonacci numbers, the newest bar the heaviest. wickworks
+/// raises for length 1. Lengths whose Fibonacci numbers overflow give pandas-ta's zeros or
+/// nulls.
+pub fn fwma(close: [f64], length: u64) -> Vec<f64> {
+    if length < 2 || close.len() < length { return [] }
+    let root = std.f64.sqrt(5.0)
+    let phi = 0.5 * (1.0 + root)
+    let psi = 0.5 * (1.0 - root)
+    let fibs: Vec<f64> = Vec.with_capacity<f64>(length)
+    for i in 0..length {
+        let power = (i + 1).to_f64()
+        fibs.push((std.f64.pow(phi, power) - std.f64.pow(psi, power)) / root)
+    }
+    ma_weighted_window(close, ma_normalized(move fibs))
+}
+
+/// swma weighs each window by a symmetric triangle. wickworks raises for length 1.
+pub fn swma(close: [f64], length: u64) -> Vec<f64> {
+    if length < 2 || close.len() < length { return [] }
+    let triangle: Vec<f64> = Vec.with_capacity<f64>(length)
+    for i in 0..length { triangle.push(std.num.min(i + 1, length - i).to_f64()) }
+    ma_weighted_window(close, ma_normalized(move triangle))
+}
+
+/// sinwma weighs each window by half a sine wave.
+pub fn sinwma(close: [f64], length: u64) -> Vec<f64> {
+    if length == 0 || close.len() < length { return [] }
+    let sines: Vec<f64> = Vec.with_capacity<f64>(length)
+    let period = (length + 1).to_f64()
+    for i in 0..length { sines.push(std.f64.sin((i + 1).to_f64() * std.f64.PI / period)) }
+    ma_weighted_window(close, ma_normalized(move sines))
+}
+
+/// alma is pandas-ta's Arnaud Legoux average: a Gaussian window with sigma 6 and offset 0.85.
+pub fn alma(close: [f64], length: u64) -> Vec<f64> {
+    if length == 0 || close.len() < length { return [] }
+    let peak = std.f64.floor(MA_ALMA_OFFSET * (length - 1).to_f64())
+    let spread = MA_ALMA_SIGMA / length.to_f64()
+    let bell: Vec<f64> = Vec.with_capacity<f64>(length)
+    for i in 0..length {
+        let distance = spread * (i.to_f64() - peak)
+        bell.push(std.f64.exp(-0.5 * (distance * distance)))
+    }
+    ma_weighted_window(close, ma_normalized(move bell))
+}
+
+/// linreg is the end point of the least-squares line through each window, at x = 1..length.
+/// Length 1 has no line, so every value is missing.
+pub fn linreg(close: [f64], length: u64) -> Vec<f64> {
+    let n = close.len()
+    if length == 0 || n < length { return [] }
+    let size = length.to_f64()
+    let x_sum = 0.5 * size * (size + 1.0)
+    let x2_sum = x_sum * (2.0 * size + 1.0) / 3.0
+    let divisor = size * x2_sum - x_sum * x_sum
+    let out = missing(n)
+    let products: Vec<f64> = Vec.filled(length, 0.0)
+    for start in 0..n - length + 1 {
+        let window = close[start..start + length]
+        for j in 0..length { products[j] = (j + 1).to_f64() * window[j] }
+        let y_sum = ma_sum(window)
+        let xy_sum = ma_sum(products)
+        let slope = (size * xy_sum - x_sum * y_sum) / divisor
+        let intercept = (y_sum * x2_sum - x_sum * xy_sum) / divisor
+        out[start + length - 1] = slope * size + intercept
+    }
+    out
+}
+
+test "wma weighs the newest bar most" {
+    let x: Vec<f64> = [1.0, 2.0, 4.0]
+    let out = wma(x, 2)
+    assert is_na(out[0])
+    assert std.f64.abs(out[1] - 5.0 / 3.0) < 1.0e-12
+    assert std.f64.abs(out[2] - 10.0 / 3.0) < 1.0e-12
+}
+
+test "too short a series is empty" {
+    let x: Vec<f64> = [1.0, 2.0, 3.0]
+    assert wma(x, 4).len() == 0
+    assert hma(x, 2).len() == 0
+    assert fwma(x, 1).len() == 0
+    assert swma(x, 1).len() == 0
+}
+
+test "linreg follows a straight line and has no value at length 1" {
+    let x: Vec<f64> = [1.0, 2.0, 3.0, 4.0]
+    let out = linreg(x, 3)
+    assert std.f64.abs(out[3] - 4.0) < 1.0e-12
+    assert is_na(linreg(x, 1)[3])
+}

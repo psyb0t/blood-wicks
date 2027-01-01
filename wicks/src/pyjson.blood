@@ -1,0 +1,374 @@
+namespace wicks
+
+// Python 3.12's json.loads, as wickworks' web stack runs it on a request body: what it accepts
+// (NaN and Infinity included), and the message and position of each refusal. Positions count
+// characters, not bytes, as Python's do.
+
+priv const PYJ_EXPECTING_VALUE: str = "Expecting value"
+priv const PYJ_EXPECTING_NAME: str = "Expecting property name enclosed in double quotes"
+priv const PYJ_EXPECTING_COLON: str = "Expecting ':' delimiter"
+priv const PYJ_EXPECTING_COMMA: str = "Expecting ',' delimiter"
+priv const PYJ_EXTRA_DATA: str = "Extra data"
+priv const PYJ_UNTERMINATED: str = "Unterminated string starting at"
+priv const PYJ_CONTROL_CHARACTER: str = "Invalid control character at"
+priv const PYJ_BAD_ESCAPE: str = "Invalid \\escape"
+priv const PYJ_BAD_UNICODE_ESCAPE: str = "Invalid \\uXXXX escape"
+priv const PYJ_UNEXPECTED_BOM: str = "Unexpected UTF-8 BOM (decode using utf-8-sig)"
+
+/// PYJ_NAN_TEXT, PYJ_INFINITY_TEXT and PYJ_NEGATIVE_INFINITY_TEXT are the number texts of the
+/// constants Python's json module reads as floats.
+pub const PYJ_NAN_TEXT: str = "NaN"
+pub const PYJ_INFINITY_TEXT: str = "Infinity"
+pub const PYJ_NEGATIVE_INFINITY_TEXT: str = "-Infinity"
+
+/// PYJ_BYTE_ORDER_MARK is the UTF-8 byte order mark Python's json module skips on bytes.
+pub const PYJ_BYTE_ORDER_MARK: str = "\u{feff}"
+
+/// PYJ_MAX_DEPTH is the deepest nesting wickworks' server reads: past it, Python's JSON reader
+/// raises RecursionError, which FastAPI answers with 400. Measured under uvicorn on Python 3.12;
+/// the exact depth there moves by one or two with the call stack.
+priv const PYJ_MAX_DEPTH: u64 = 9982
+
+priv const PYJ_HIGH_SURROGATE_FIRST: u32 = 0xd800
+priv const PYJ_HIGH_SURROGATE_LAST: u32 = 0xdbff
+priv const PYJ_LOW_SURROGATE_FIRST: u32 = 0xdc00
+priv const PYJ_LOW_SURROGATE_LAST: u32 = 0xdfff
+priv const PYJ_SURROGATE_BASE: u32 = 0x10000
+priv const PYJ_HEX_DIGITS: u64 = 4
+/// PYJ_PAIR_LENGTH is the length of the `\uXXXX` that may follow a high surrogate escape.
+priv const PYJ_PAIR_LENGTH: u64 = 6
+
+/// PyJsonError is why Python's json.loads refuses a text. `Decode` is a JSONDecodeError with its
+/// message and character position. `Value` is another ValueError: an integer longer than Python
+/// converts, or nesting past PYJ_MAX_DEPTH. `Surrogate` is a lone surrogate escape: Python reads
+/// it, but blood-wicks cannot hold it in a string, and wickworks fails to write any answer that
+/// echoes it.
+pub enum PyJsonError {
+    Decode { message: str, position: u64 },
+    Value,
+    Surrogate,
+}
+
+/// PyjCursor is where reading continues, the byte after the last value read, and whether a lone
+/// surrogate escape was seen. Python decodes those; the refusal waits until the text has no
+/// decode error, which Python would report instead.
+@derive(Copy)
+priv struct PyjCursor {
+    at: u64
+    lone_surrogate: bool
+}
+
+priv fn pyj_decode_error(text: str, message: str, at: u64) -> PyJsonError {
+    let position = std.text.char_count(text[0..at])
+    PyJsonError.Decode { message: message.clone(), position }
+}
+
+priv fn pyj_is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+priv fn pyj_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn pyj_skip_space(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && pyj_is_space(text.byte(at)) { at += 1 }
+    at
+}
+
+/// pyj_has reports whether `word`, which is ASCII, starts at `at`.
+priv fn pyj_has(text: str, at: u64, word: str) -> bool {
+    if at + word.len() > text.len() { return false }
+    for i in 0..word.len() {
+        if text.byte(at + i) != word.byte(i) { return false }
+    }
+    true
+}
+
+priv fn pyj_number_value(text: str) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: text.clone() } }
+}
+
+/// pyj_hex reads four hex digits at `at`, or None.
+priv fn pyj_hex(text: str, at: u64) -> Option<u32> {
+    let value: u32 = 0
+    for i in 0..PYJ_HEX_DIGITS {
+        let b = text.byte(at + i)
+        let digit: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u32() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u32() + 10
+        } else {
+            return .None
+        }
+        value = value * 16 + digit
+    }
+    .Some(value)
+}
+
+/// pyj_escape is the text a one-letter escape stands for, or empty for an invalid one.
+priv fn pyj_escape(b: u8) -> str {
+    match b {
+        '"' => "\"",
+        '\\' => "\\",
+        '/' => "/",
+        'b' => "\u{8}",
+        'f' => "\u{c}",
+        'n' => "\n",
+        'r' => "\r",
+        't' => "\t",
+        _ => "",
+    }
+}
+
+priv fn pyj_is_surrogate(c: u32) -> bool {
+    c >= PYJ_HIGH_SURROGATE_FIRST && c <= PYJ_LOW_SURROGATE_LAST
+}
+
+/// pyj_string reads the string whose opening quote is at `quote`, as CPython's scanstring does.
+priv fn pyj_string(text: str, mut cursor: PyjCursor, quote: u64) -> str fails { PyJsonError } {
+    let length = text.len()
+    let out = ""
+    let at = quote + 1
+    let chunk = at
+    loop {
+        while at < length {
+            let b = text.byte(at)
+            if b == '"' || b == '\\' || b < 0x20 { break }
+            at += 1
+        }
+        if at >= length { fail pyj_decode_error(text, PYJ_UNTERMINATED, quote) }
+        if at > chunk { out.push(text[chunk..at]) }
+        let b = text.byte(at)
+        if b < 0x20 { fail pyj_decode_error(text, PYJ_CONTROL_CHARACTER, at) }
+        if b == '"' {
+            cursor.at = at + 1
+            return out
+        }
+        let escape_at = at + 1
+        if escape_at >= length { fail pyj_decode_error(text, PYJ_UNTERMINATED, quote) }
+        let letter = text.byte(escape_at)
+        if letter != 'u' {
+            let replacement = pyj_escape(letter)
+            if replacement == "" { fail pyj_decode_error(text, PYJ_BAD_ESCAPE, at) }
+            out.push(replacement)
+            at = escape_at + 1
+            chunk = at
+            continue
+        }
+        // CPython wants the four digits and at least one more character.
+        let end = escape_at + 1 + PYJ_HEX_DIGITS
+        if end >= length { fail pyj_decode_error(text, PYJ_BAD_UNICODE_ESCAPE, escape_at) }
+        let .Some(code) = pyj_hex(text, escape_at + 1) else {
+            fail pyj_decode_error(text, PYJ_BAD_UNICODE_ESCAPE, escape_at)
+        }
+        let scalar = code
+        at = end
+        let is_high = code >= PYJ_HIGH_SURROGATE_FIRST && code <= PYJ_HIGH_SURROGATE_LAST
+        let pair_follows = end + PYJ_PAIR_LENGTH < length && text.byte(end) == '\\' && text.byte(end + 1) == 'u'
+        if is_high && pair_follows {
+            let .Some(low) = pyj_hex(text, end + 2) else {
+                fail pyj_decode_error(text, PYJ_BAD_UNICODE_ESCAPE, end + 1)
+            }
+            if low >= PYJ_LOW_SURROGATE_FIRST && low <= PYJ_LOW_SURROGATE_LAST {
+                scalar = PYJ_SURROGATE_BASE + ((code - PYJ_HIGH_SURROGATE_FIRST) << 10)
+                    + (low - PYJ_LOW_SURROGATE_FIRST)
+                at = end + PYJ_PAIR_LENGTH
+            }
+        }
+        if pyj_is_surrogate(scalar) {
+            cursor.lone_surrogate = true
+            chunk = at
+            continue
+        }
+        out.push(std.text.from_scalar(scalar))
+        chunk = at
+    }
+}
+
+/// pyj_number reads the number at `start`, as CPython's _match_number does. None when no number
+/// starts there.
+priv fn pyj_number(text: str, mut cursor: PyjCursor, start: u64) -> Option<std.json.Value> fails { PyJsonError } {
+    let length = text.len()
+    let at = start
+    if at < length && text.byte(at) == '-' { at += 1 }
+    if at >= length { return .None }
+    let first = text.byte(at)
+    if first >= '1' && first <= '9' {
+        at += 1
+        while at < length && pyj_is_digit(text.byte(at)) { at += 1 }
+    } else if first == '0' {
+        at += 1
+    } else {
+        return .None
+    }
+    let is_float = false
+    if at + 1 < length && text.byte(at) == '.' && pyj_is_digit(text.byte(at + 1)) {
+        is_float = true
+        at += 2
+        while at < length && pyj_is_digit(text.byte(at)) { at += 1 }
+    }
+    if at < length && (text.byte(at) == 'e' || text.byte(at) == 'E') {
+        let exponent_at = at
+        at += 1
+        if at < length && (text.byte(at) == '+' || text.byte(at) == '-') { at += 1 }
+        while at < length && pyj_is_digit(text.byte(at)) { at += 1 }
+        if pyj_is_digit(text.byte(at - 1)) { is_float = true } else { at = exponent_at }
+    }
+    let literal: str = text[start..at].clone()
+    let digits = if text.byte(start) == '-' { at - start - 1 } else { at - start }
+    if !is_float && digits > VAL_INT_MAX_DIGITS { fail PyJsonError.Value }
+    cursor.at = at
+    .Some(pyj_number_value(literal))
+}
+
+priv fn pyj_object(text: str, mut cursor: PyjCursor, open: u64, depth: u64) -> std.json.Value fails { PyJsonError } {
+    let length = text.len()
+    let members = std.json.object()
+    let at = pyj_skip_space(text, open + 1)
+    if at < length && text.byte(at) == '}' {
+        cursor.at = at + 1
+        return members.finish()
+    }
+    loop {
+        if at >= length || text.byte(at) != '"' { fail pyj_decode_error(text, PYJ_EXPECTING_NAME, at) }
+        let key = pyj_string(text, mut cursor, at)?
+        at = pyj_skip_space(text, cursor.at)
+        if at >= length || text.byte(at) != ':' { fail pyj_decode_error(text, PYJ_EXPECTING_COLON, at) }
+        at = pyj_skip_space(text, at + 1)
+        let value = pyj_value(text, mut cursor, at, depth + 1)?
+        members.push(key, value)
+        at = pyj_skip_space(text, cursor.at)
+        if at < length && text.byte(at) == '}' { break }
+        if at >= length || text.byte(at) != ',' { fail pyj_decode_error(text, PYJ_EXPECTING_COMMA, at) }
+        at = pyj_skip_space(text, at + 1)
+    }
+    cursor.at = at + 1
+    members.finish()
+}
+
+priv fn pyj_array(text: str, mut cursor: PyjCursor, open: u64, depth: u64) -> std.json.Value fails { PyJsonError } {
+    let length = text.len()
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let at = pyj_skip_space(text, open + 1)
+    if at < length && text.byte(at) == ']' {
+        cursor.at = at + 1
+        return std.json.Value.List { items }
+    }
+    loop {
+        items.push(pyj_value(text, mut cursor, at, depth + 1)?)
+        at = pyj_skip_space(text, cursor.at)
+        if at < length && text.byte(at) == ']' { break }
+        if at >= length || text.byte(at) != ',' { fail pyj_decode_error(text, PYJ_EXPECTING_COMMA, at) }
+        at = pyj_skip_space(text, at + 1)
+    }
+    cursor.at = at + 1
+    std.json.Value.List { items }
+}
+
+/// pyj_constant is the NaN or Infinity constant starting at `at`, or empty.
+priv fn pyj_constant(text: str, at: u64) -> str {
+    if pyj_has(text, at, PYJ_NAN_TEXT) { return PYJ_NAN_TEXT }
+    if pyj_has(text, at, PYJ_INFINITY_TEXT) { return PYJ_INFINITY_TEXT }
+    if pyj_has(text, at, PYJ_NEGATIVE_INFINITY_TEXT) { return PYJ_NEGATIVE_INFINITY_TEXT }
+    ""
+}
+
+/// pyj_value reads the value at `at`, as CPython's scan_once does.
+priv fn pyj_value(text: str, mut cursor: PyjCursor, at: u64, depth: u64) -> std.json.Value fails { PyJsonError } {
+    if depth > PYJ_MAX_DEPTH { fail PyJsonError.Value }
+    if at >= text.len() { fail pyj_decode_error(text, PYJ_EXPECTING_VALUE, at) }
+    let b = text.byte(at)
+    if b == '"' {
+        let s = pyj_string(text, mut cursor, at)?
+        return std.json.Value.Str { value: s }
+    }
+    if b == '{' { return pyj_object(text, mut cursor, at, depth)? }
+    if b == '[' { return pyj_array(text, mut cursor, at, depth)? }
+    if pyj_has(text, at, "null") {
+        cursor.at = at + 4
+        return std.json.Value.Null
+    }
+    if pyj_has(text, at, "true") {
+        cursor.at = at + 4
+        return std.json.Value.Bool { value: true }
+    }
+    if pyj_has(text, at, "false") {
+        cursor.at = at + 5
+        return std.json.Value.Bool { value: false }
+    }
+    let constant = pyj_constant(text, at)
+    if constant != "" {
+        cursor.at = at + constant.len()
+        return pyj_number_value(constant)
+    }
+    let .Some(number) = pyj_number(text, mut cursor, at)? else {
+        fail pyj_decode_error(text, PYJ_EXPECTING_VALUE, at)
+    }
+    number
+}
+
+/// pyj_loads is Python's json.loads on a str: a leading byte order mark is an error, as it is in
+/// Python. Callers holding the body's bytes strip the mark first, as Python's bytes path does.
+pub fn pyj_loads(text: str) -> std.json.Value fails { PyJsonError } {
+    if text.starts_with(PYJ_BYTE_ORDER_MARK) { fail pyj_decode_error(text, PYJ_UNEXPECTED_BOM, 0) }
+    let cursor = PyjCursor { at: 0, lone_surrogate: false }
+    let value = pyj_value(text, mut cursor, pyj_skip_space(text, 0), 0)?
+    let end = pyj_skip_space(text, cursor.at)
+    if end != text.len() { fail pyj_decode_error(text, PYJ_EXTRA_DATA, end) }
+    if cursor.lone_surrogate { fail PyJsonError.Surrogate }
+    value
+}
+
+/// pyj_float is the float Python holds for a JSON number: NaN and the infinities included, and
+/// an overflowing float literal as an infinity. None for an integer literal too large for a
+/// float, and for anything that is not a number.
+pub fn pyj_float(v: std.json.Value) -> Option<f64> {
+    let .Number { value } = v else { return .None }
+    if value.text == PYJ_NAN_TEXT { return .Some(std.f64.NAN) }
+    if value.text == PYJ_INFINITY_TEXT { return .Some(std.f64.INFINITY) }
+    if value.text == PYJ_NEGATIVE_INFINITY_TEXT { return .Some(0.0 - std.f64.INFINITY) }
+    if v.as_f64() is .Some(x) { return .Some(x) }
+    if val_is_int_literal(value.text) { return .None }
+    .Some(if value.text.starts_with("-") { 0.0 - std.f64.INFINITY } else { std.f64.INFINITY })
+}
+
+/// pyj_is_constant reports whether a number is one of Python's NaN and Infinity constants.
+pub fn pyj_is_constant(v: std.json.Value) -> bool {
+    let .Number { value } = v else { return false }
+    value.text == PYJ_NAN_TEXT || value.text == PYJ_INFINITY_TEXT || value.text == PYJ_NEGATIVE_INFINITY_TEXT
+}
+
+priv fn pyj_outcome(text: str) -> str {
+    pyj_loads(text) catch {
+        PyJsonError.Decode { message, position } => return "$message $position",
+        PyJsonError.Value => return "value",
+        PyJsonError.Surrogate => return "surrogate",
+    }
+    "ok"
+}
+
+test "decode errors carry CPython's message and position" {
+    assert pyj_outcome("") == "Expecting value 0"
+    assert pyj_outcome("{\"a\":1,}") == "Expecting property name enclosed in double quotes 7"
+    assert pyj_outcome("[1,]") == "Expecting value 3"
+    assert pyj_outcome("{\"a\" 1}") == "Expecting ':' delimiter 5"
+    assert pyj_outcome("[1 2]") == "Expecting ',' delimiter 3"
+    assert pyj_outcome("\"a\\x\"") == "Invalid \\escape 2"
+    assert pyj_outcome("\"a\\u12\"") == "Invalid \\uXXXX escape 3"
+    assert pyj_outcome("\"\\ud800\\u12\"") == "Invalid \\uXXXX escape 8"
+    assert pyj_outcome("\"a\u{1}\"") == "Invalid control character at 2"
+    assert pyj_outcome("\"abc") == "Unterminated string starting at 0"
+    assert pyj_outcome("1.e5") == "Extra data 1"
+    assert pyj_outcome("-") == "Expecting value 0"
+    assert pyj_outcome("\t\n {\"é\":\"ü\"\u{0}}") == "Expecting ',' delimiter 11"
+    assert pyj_outcome("[NaN, -Infinity, Infinity]") == "ok"
+    assert pyj_outcome("Infinityx") == "Extra data 8"
+}
+
+test "surrogate pairs join and lone surrogates are refused" {
+    let v = pyj_loads("\"\\ud83d\\ude00\"") catch {
+        PyJsonError.Decode { .. } | PyJsonError.Value | PyJsonError.Surrogate => return,
+    }
+    assert v.as_str() == .Some("\u{1f600}")
+    assert pyj_outcome("\"\\ud800\"") == "surrogate"
+}

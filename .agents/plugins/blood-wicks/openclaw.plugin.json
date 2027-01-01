@@ -1,0 +1,39 @@
+{
+  "name": "@psyb0t/blood-wicks",
+  "id": "@psyb0t/blood-wicks",
+  "version": "0.0.0",
+  "type": "code-plugin",
+  "summary": "Connect an OpenClaw agent to a self-hosted blood-wicks server over MCP: OHLCV bars in, technical indicators and Smart Money Concepts objects out.",
+  "description": "A stdio-to-HTTP bridge that connects an MCP client (OpenClaw, Claude, Cursor, Codex and others) to the MCP endpoint (/mcp) of a running blood-wicks server. Its tools are health, list_indicators (the indicator types you can request), metadata (the catalog of every output path) and compute (candlestick bars and a selection of indicators in, the computed values out). blood-wicks keeps no state and gives no trading signals. You run the server yourself and point this bridge at it. See https://github.com/psyb0t/blood-wicks.",
+  "extensions": ["./bin/cli.js"],
+  "compat": {
+    "pluginApi": ">=2026.3.24-beta.2"
+  },
+  "build": {
+    "openclawVersion": "2026.3.24-beta.2"
+  },
+  "environment": {
+    "BLOOD_WICKS_URL": {
+      "required": true,
+      "description": "Base URL of your running blood-wicks server, such as http://localhost:8000. The bridge appends /mcp."
+    },
+    "BLOOD_WICKS_TOKEN": {
+      "required": false,
+      "description": "Bearer token, only if a reverse proxy in front of blood-wicks requires one. blood-wicks itself has no authentication."
+    }
+  },
+  "configSchema": {
+    "type": "object",
+    "required": ["url"],
+    "properties": {
+      "url": {
+        "type": "string",
+        "description": "Base URL of your running blood-wicks server, such as http://localhost:8000. The bridge appends /mcp."
+      },
+      "token": {
+        "type": "string",
+        "description": "Bearer token, only if a reverse proxy in front of blood-wicks requires one. blood-wicks itself has no authentication."
+      }
+    }
+  }
+}

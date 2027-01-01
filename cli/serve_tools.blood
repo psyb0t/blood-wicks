@@ -1,0 +1,264 @@
+namespace wicks_cli
+
+priv const MCP_SERVER_NAME: str = "wickworks"
+/// MCP_SERVER_VERSION is the serverInfo version wickworks reports: FastMCP fills it with the
+/// version of the MCP Python SDK it runs (mcp 1.27.1), not wickworks' own.
+priv const MCP_SERVER_VERSION: str = "1.27.1"
+priv const MCP_INSTRUCTIONS: str = "Stateless OHLC primitives service. Feed it candlestick bars plus a selection of technical indicators / Smart-Money-Concepts objects and it returns the computed primitives — no scoring, no opinions, no state. Call list_indicators for the indicator types you can request, metadata for the human-readable catalog of every output path, then compute with your bars. Every call is self-contained."
+priv const TOOL_HEALTH: str = "health"
+priv const TOOL_LIST_INDICATORS: str = "list_indicators"
+priv const TOOL_METADATA: str = "metadata"
+priv const TOOL_COMPUTE: str = "compute"
+
+priv const DESCRIBE_HEALTH: str = "Liveness check + the running wickworks version."
+/// The descriptions are wickworks' docstrings as Python 3.12 keeps them, indentation included.
+priv const DESCRIBE_LIST_INDICATORS: str = "List the registered indicator types accepted by ``compute``'s\n        ``indicators`` map. Each name is a valid spec key: ``spec=true`` runs\n        the indicator with its defaults; a params object overrides them (include\n        ``\"type\"`` to run a known indicator under a different output name). This\n        is the indicator catalog only — Smart-Money-Concepts objects and derived\n        levels have their own output paths; call ``metadata`` for the full set."
+priv const DESCRIBE_METADATA: str = "Static catalog of human-readable labels + descriptions for every\n        output path ``compute`` can produce. Content is static for a given\n        wickworks version — cache it and invalidate on the ``version`` field."
+priv const DESCRIBE_COMPUTE: str = "Compute indicators + SMC primitives from OHLC bars.\n\n        ``bars``: list of ``{time (UTC unix seconds), open, high, low, close,\n        volume}``. The caller chooses the volume or activity series before the\n        request. ``indicators``: map of output-name -> spec,\n        where ``spec=true`` runs the indicator (keyed by name) with defaults, or\n        a params object overrides them (include ``\"type\"`` to run a known\n        indicator under a different output name). ``symbol`` / ``timeframe``\n        are echoed back.\n\n        Returns the primitives as JSON (camelCase keys) — the same envelope as\n        the REST ``POST /`` (``symbol``, ``timeframe``, ``candles``, plus one\n        entry per requested output name). Raises on unknown indicator, empty\n        bars/indicators, too many bars, or insufficient bars for a requested\n        indicator's warm-up.\n        "
+
+priv const SCHEMA_HEALTH: str = r#"{"properties":{},"title":"healthArguments","type":"object"}"#
+priv const SCHEMA_LIST_INDICATORS: str = r#"{"properties":{},"title":"list_indicatorsArguments","type":"object"}"#
+priv const SCHEMA_METADATA: str = r#"{"properties":{},"title":"metadataArguments","type":"object"}"#
+priv const SCHEMA_COMPUTE: str = r#"{"properties":{"bars":{"items":{"additionalProperties":true,"type":"object"},"title":"Bars","type":"array"},"indicators":{"additionalProperties":true,"title":"Indicators","type":"object"},"timeframe":{"default":"","title":"Timeframe","type":"string"},"symbol":{"default":"","title":"Symbol","type":"string"}},"required":["bars","indicators"],"title":"computeArguments","type":"object"}"#
+
+priv const OUTPUT_HEALTH: str = r#"{"additionalProperties":true,"title":"healthDictOutput","type":"object"}"#
+priv const OUTPUT_LIST_INDICATORS: str = r#"{"additionalProperties":true,"title":"list_indicatorsDictOutput","type":"object"}"#
+priv const OUTPUT_METADATA: str = r#"{"additionalProperties":true,"title":"metadataDictOutput","type":"object"}"#
+priv const OUTPUT_COMPUTE: str = r#"{"additionalProperties":true,"title":"computeDictOutput","type":"object"}"#
+
+/// A session accepts `tools/*` only after the handshake, so each request replays one.
+priv const SESSION_INITIALIZE: str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"wicks","version":"1"}}}"#
+priv const SESSION_INITIALIZED: str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+
+priv const COMPUTE_ERROR_PREFIX: str = "Error executing tool compute: "
+/// COMPUTE_ARGUMENTS_TITLE is the name of the model FastMCP builds from the compute tool's
+/// signature, which its ValidationError text names.
+priv const COMPUTE_ARGUMENTS_TITLE: str = "computeArguments"
+priv const INVALID_REQUEST_PREFIX: str = "invalid request: "
+priv const UNKNOWN_TOOL_PREFIX: str = "Unknown tool: "
+/// The session writes `id` after `result`, so this marks where the result object ends.
+priv const RESULT_END: str = "},\"id\":"
+priv const RESULT_NOT_ERROR: str = ",\"isError\":false"
+
+priv fn serve_is_tool(name: str) -> bool {
+    match name {
+        "health" | "list_indicators" | "metadata" | "compute" => true,
+        _ => false,
+    }
+}
+
+/// ServeToolSpec is one tool as wickworks declares it: its name, docstring, and input and output
+/// JSON schemas.
+priv struct ServeToolSpec {
+    name: str
+    description: str
+    input: str
+    output: str
+}
+
+priv fn serve_tool(spec: ServeToolSpec) -> mcp.Tool fails { mcp.Error } {
+    let tool = mcp.Tool.new(spec.name.clone(), spec.description.clone(), mcp.Schema.parse(spec.input)?)
+    mcp.Tool.with_output_schema(move tool, mcp.JsonObject.parse(spec.output)?)
+}
+
+priv fn serve_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    tools.push(serve_tool(ServeToolSpec { name: TOOL_HEALTH, description: DESCRIBE_HEALTH, input: SCHEMA_HEALTH, output: OUTPUT_HEALTH })?)
+    tools.push(serve_tool(ServeToolSpec {
+        name: TOOL_LIST_INDICATORS,
+        description: DESCRIBE_LIST_INDICATORS,
+        input: SCHEMA_LIST_INDICATORS,
+        output: OUTPUT_LIST_INDICATORS,
+    })?)
+    tools.push(serve_tool(ServeToolSpec { name: TOOL_METADATA, description: DESCRIBE_METADATA, input: SCHEMA_METADATA, output: OUTPUT_METADATA })?)
+    tools.push(serve_tool(ServeToolSpec { name: TOOL_COMPUTE, description: DESCRIBE_COMPUTE, input: SCHEMA_COMPUTE, output: OUTPUT_COMPUTE })?)
+    mcp.Catalog.new(mcp.Catalog.Spec { tools })?
+}
+
+priv fn serve_session() -> mcp.Session fails { mcp.Error } {
+    let config = mcp.Session.Config.new(MCP_SERVER_NAME.clone(), MCP_SERVER_VERSION.clone())
+    let session = mcp.Session.new(move config, serve_catalog()?)?
+    let _ = session.feed(SESSION_INITIALIZE)
+    let _ = session.feed(SESSION_INITIALIZED)
+    let _ = session.take_outbound()
+    session
+}
+
+/// serve_last_frame is the newest message the session queued.
+priv fn serve_last_frame(mut session: mcp.Session) -> str {
+    let out = ""
+    for frame in session.take_outbound() {
+        out = std.text.from_utf8_lossy(frame.bytes.view_of())
+    }
+    out
+}
+
+/// serve_tools_list is the `tools/list` response for the request with the JSON id `id`.
+priv fn serve_tools_list(id: str) -> str fails { mcp.Error } {
+    let session = serve_session()?
+    let message = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/list\"}"
+    let _ = session.feed(message)
+    serve_last_frame(mut session)
+}
+
+/// serve_tool_reply wraps `result` in the `tools/call` response for the JSON id `id`. The
+/// session omits a false `isError`, which wickworks sends.
+priv fn serve_tool_reply(id: str, tool: str, move result: mcp.Tool.Result) -> str fails { mcp.Error } {
+    let session = serve_session()?
+    let failed = result.status is .Error
+    let name = if serve_is_tool(tool) { tool.clone() } else { TOOL_HEALTH.clone() }
+    let message = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":{}}}"
+    let .Some(event) = session.feed(message) else {
+        return serve_last_frame(mut session)
+    }
+    let .CallTool { call } = event else { return serve_last_frame(mut session) }
+    let _ = session.reply_tool(call.id, move result)
+    let frame = serve_last_frame(mut session)
+    if failed { return frame }
+    let parts = std.text.rsplit_once(frame, RESULT_END) catch { NotFound => return frame }
+    "${parts.before}$RESULT_NOT_ERROR$RESULT_END${parts.after}"
+}
+
+/// serve_structured is a successful result: the value, and the same value as indented text.
+priv fn serve_structured(json: str) -> mcp.Tool.Result fails { mcp.Error, std.json.Bad } {
+    let content: Vec<mcp.Content> = [mcp.Content.Text { text: std.json.format_pretty(json)? }]
+    mcp.Tool.Result { content, structured: .Some(mcp.JsonValue.parse(json)?) }
+}
+
+priv fn serve_indicators_json() -> str {
+    let names: Vec<str> = []
+    for kind in wicks.KINDS { names.push(kind.clone()) }
+    names.sort()
+    let w = wicks.JsonWriter.new()
+    w.begin_object()
+    w.key("indicators")
+    w.begin_array()
+    for name in names { w.string(name) }
+    w.end_array()
+    w.end_object()
+    w.out
+}
+
+/// serve_py_repr quotes a string the way Python prints it inside a list of dicts.
+priv fn serve_py_repr(text: str) -> str {
+    let single = text.contains("'") && !text.contains("\"")
+    let quote: u8 = if single { '"' } else { '\'' }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(quote)
+    let raw: [u8] = text
+    for b in raw {
+        if b == '\n' { out.push_str("\\n"); continue }
+        if b == '\r' { out.push_str("\\r"); continue }
+        if b == '\t' { out.push_str("\\t"); continue }
+        if b == quote || b == '\\' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    out.push_byte(quote)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn serve_insufficient_text(message: str, available: u64, deficits: Vec<wicks.Deficit>) -> str {
+    let items: Vec<str> = []
+    for d in deficits {
+        items.push("{'outputKey': ${serve_py_repr(d.key)}, 'type': ${serve_py_repr(d.kind)}, 'required': ${d.required}, 'available': ${d.available}}")
+    }
+    "insufficient_bars: $message (available=$available, deficits=[${std.text.join(items, ", ")}])"
+}
+
+/// serve_arguments_value is the tool call's arguments as a JSON value: an empty object when the
+/// call sends none, as FastMCP reads them.
+priv fn serve_arguments_value(arguments: Option<std.json.DocNode>) -> std.json.Value {
+    let .Some(node) = arguments else { return std.json.object().finish() }
+    if node.is_null() { return std.json.object().finish() }
+    std.json.Value.parse(std.text.from_utf8_lossy(node.raw_bytes())) catch {
+        std.json.Bad { .. } => return std.json.object().finish(),
+    }
+}
+
+/// serve_refusal is a refused request's text in the MCP tool error.
+priv fn serve_refusal(error_text: str) -> (str, str) { ("", error_text.clone()) }
+
+/// serve_compute_tool runs the compute tool in wickworks' order: FastMCP's argument checks,
+/// empty and oversized input, the ComputeRequest model, the time conversion, then the
+/// indicators. The second value of the pair is an error message, empty on success.
+priv fn serve_compute_tool(settings: ServeSettings, arguments: Option<std.json.DocNode>) -> (str, str) {
+    let given = wicks.sch_validate_arguments(serve_arguments_value(arguments)) catch {
+        wicks.RequestError.Issues { issues } => return serve_refusal(wicks.sch_text(issues, COMPUTE_ARGUMENTS_TITLE)),
+        wicks.RequestError.Schema { message } => return serve_refusal(message),
+        wicks.RequestError.Invalid { message } => return serve_refusal(message),
+        wicks.RequestError.Unparsable => return serve_refusal(wicks.PARSE_FAILED_MESSAGE),
+        wicks.RequestError.Unencodable => return serve_refusal(wicks.LONE_SURROGATE_MESSAGE),
+    }
+    let count = given.bars.len()
+    if count == 0 { return serve_refusal("bars must not be empty") }
+    if given.indicators.len() == 0 { return serve_refusal("indicators must not be empty") }
+    if count.to_i64() > settings.max_bars { return serve_refusal("too many bars: $count > MAX_BARS=${settings.max_bars}") }
+    let body = std.json.object()
+    body.push("symbol", std.json.Value.Str { value: given.symbol })
+    body.push("timeframe", std.json.Value.Str { value: given.timeframe })
+    body.push("bars", given.bars)
+    body.push("indicators", given.indicators)
+    let request = wicks.sch_validate_request(body.finish()) catch {
+        wicks.RequestError.Issues { issues } => {
+            return serve_refusal("$INVALID_REQUEST_PREFIX${wicks.request_error_text(issues)}")
+        },
+        wicks.RequestError.Schema { message } => return serve_refusal(message),
+        wicks.RequestError.Invalid { message } => return serve_refusal(message),
+        wicks.RequestError.Unparsable => return serve_refusal(wicks.PARSE_FAILED_MESSAGE),
+        wicks.RequestError.Unencodable => return serve_refusal(wicks.LONE_SURROGATE_MESSAGE),
+    }
+    if request.huge_time != "" { return serve_refusal(wicks.huge_time_message(request.huge_time)) }
+    let out = wicks.compute(move request, settings.min_bars) catch {
+        wicks.ComputeError.Unknown { message } => return ("", message.clone()),
+        wicks.ComputeError.Invalid { message } => return ("", message.clone()),
+        wicks.ComputeError.InsufficientBars { message, available, deficits } => {
+            return ("", serve_insufficient_text(message, available, deficits))
+        },
+        wicks.ComputeError.Internal { message } => return ("", message.clone()),
+    }
+    (out, "")
+}
+
+/// serve_call_tool runs one tool. `arguments` is `None` when the call sends none.
+priv fn serve_call_tool(settings: ServeSettings, name: str, arguments: Option<std.json.DocNode>) -> mcp.Tool.Result
+    fails { mcp.Error, std.json.Bad } {
+    if name == TOOL_HEALTH { return serve_structured(serve_health_json())? }
+    if name == TOOL_LIST_INDICATORS { return serve_structured(serve_indicators_json())? }
+    if name == TOOL_METADATA { return serve_structured(wicks.SRV_METADATA_JSON)? }
+    if name != TOOL_COMPUTE { return mcp.Tool.Result.error("$UNKNOWN_TOOL_PREFIX$name") }
+    let (out, problem) = serve_compute_tool(settings, arguments)
+    if problem != "" { return mcp.Tool.Result.error("$COMPUTE_ERROR_PREFIX$problem") }
+    serve_structured(out)?
+}
+
+/// serve_mcp_info is the server wickworks' FastMCP app reports to `initialize`.
+priv fn serve_mcp_info() -> aichteeteapee.emseepee.Info {
+    aichteeteapee.emseepee.Info { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION, instructions: MCP_INSTRUCTIONS }
+}
+
+/// ServeTools are wickworks' four MCP tools. Their answers are whole frames, written by the MCP
+/// session in FastMCP's key order.
+@derive(Copy)
+priv struct ServeTools {
+    settings: ServeSettings
+}
+
+impl aichteeteapee.emseepee.Tools for ServeTools {
+    fn list(mut t: Self, id: str) -> aichteeteapee.emseepee.Answer fails { ctxerrors.Error } {
+        let frame = serve_tools_list(id) catch {
+            mcp.Error { .. } => fail ctxerrors.new("build the MCP tool list"),
+        }
+        .Frame { json: frame }
+    }
+
+    fn call(mut t: Self, id: str, name: str, arguments: Option<std.json.DocNode>) -> aichteeteapee.emseepee.Answer fails { ctxerrors.Error } {
+        let result = serve_call_tool(t.settings, name, arguments) catch {
+            mcp.Error { .. } => fail ctxerrors.new("run the MCP tool $name"),
+            std.json.Bad { .. } => fail ctxerrors.new("encode the result of the MCP tool $name"),
+        }
+        let frame = serve_tool_reply(id, name, move result) catch {
+            mcp.Error { .. } => fail ctxerrors.new("write the reply of the MCP tool $name"),
+        }
+        .Frame { json: frame }
+    }
+}

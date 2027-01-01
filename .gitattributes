@@ -1,0 +1,4 @@
+# The bar fixtures are CSV with CRLF line endings, as tests/fetch_fixtures.py writes them.
+fixtures/bars/*.csv -whitespace
+# The generated catalog holds wickworks' /docs and /redoc pages byte for byte.
+wicks/src/metadata_catalog.blood -whitespace

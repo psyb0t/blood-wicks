@@ -1,0 +1,29 @@
+namespace wicks
+
+/// run_averages writes the alternative moving averages of the close. It returns false when
+/// `kind` is not one of them. The default lengths are wickworks' registry defaults.
+pub fn run_averages(mut ctx: Context, kind: str, params: std.json.Value, mut w: JsonWriter) -> bool {
+    match kind {
+        "hma" => w.series(hma(ctx.bars.close, ma_length(params, 21))),
+        "wma" => w.series(wma(ctx.bars.close, ma_length(params, 21))),
+        "dema" => w.series(dema(ctx.bars.close, ma_length(params, 21))),
+        "tema" => w.series(tema(ctx.bars.close, ma_length(params, 21))),
+        "t3" => w.series(t3(ctx.bars.close, ma_length(params, 10))),
+        "kama" => w.series(kama(ctx.bars.close, ma_length(params, 10))),
+        "alma" => w.series(alma(ctx.bars.close, ma_length(params, 10))),
+        "linreg" => w.series(linreg(ctx.bars.close, ma_length(params, 14))),
+        "jma" => w.series(jma(ctx.bars.close, ma_length(params, 7))),
+        "zlma" => w.series(zlma(ctx.bars.close, ma_length(params, 10))),
+        "rma" => w.series(rma(ctx.bars.close, ma_length(params, 10))),
+        "fwma" => w.series(fwma(ctx.bars.close, ma_length(params, 10))),
+        "swma" => w.series(swma(ctx.bars.close, ma_length(params, 10))),
+        "sinwma" => w.series(sinwma(ctx.bars.close, ma_length(params, 14))),
+        "trima" => w.series(trima(ctx.bars.close, ma_length(params, 10))),
+        _ => return false,
+    }
+    true
+}
+
+priv fn ma_length(params: std.json.Value, fallback: u64) -> u64 {
+    param_u64(params, ["length"], fallback)
+}

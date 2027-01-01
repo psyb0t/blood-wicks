@@ -1,0 +1,9 @@
+Package {
+    name: "wicks_bench"
+    src: "."
+    entry: "wicks_bench.main"
+    caps: [Fs, Env, Stdio, Clock]
+    deps: [
+        Dep { name: "wicks" }
+    ]
+}

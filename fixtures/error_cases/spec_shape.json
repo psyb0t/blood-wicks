@@ -1,0 +1,9 @@
+[
+  {"name": "spec false", "indicators": {"rsi": false}},
+  {"name": "spec integer one", "indicators": {"rsi": 1}},
+  {"name": "spec float", "indicators": {"rsi": 1.0}},
+  {"name": "spec string", "indicators": {"rsi": "true"}},
+  {"name": "spec null", "indicators": {"rsi": null}},
+  {"name": "spec list", "indicators": {"rsi": []}},
+  {"name": "spec shape with quoted key", "indicators": {"a'b": 2}}
+]

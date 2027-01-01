@@ -1,0 +1,167 @@
+namespace wicks
+
+priv const AN_SR_SWING_LENGTH: u64 = 7
+priv const AN_SR_EVIDENCE_BARS: u64 = 500
+priv const AN_SR_TOUCH_SEPARATION_BARS: u64 = 5
+priv const AN_SR_TOUCH_TOLERANCE_ATR: f64 = 0.5
+priv const AN_SR_SPACING_ATR: f64 = 3.0
+priv const AN_SR_MAX_LEVELS_PER_SIDE: u64 = 3
+priv const AN_SR_MIN_TOUCHES: u64 = 2
+priv const AN_SR_MIN_BARS: u64 = 50
+
+/// AnPivot is a swing of the 7-bar pass behind support and resistance: `kind` 1 high, -1 low.
+@derive(Copy)
+pub struct AnPivot {
+    pub idx: u64
+    pub kind: i64
+    pub level: f64
+    pub alive: bool
+}
+
+/// AnLevel is one support (`kind` -1) or resistance (`kind` 1) level.
+@derive(Copy)
+pub struct AnLevel {
+    pub level: f64
+    pub kind: i64
+    pub distance_pct: f64
+    pub touches: u64
+}
+
+/// AnCandidate is a swing level that was touched often enough, before spacing is applied.
+@derive(Copy)
+priv struct AnCandidate {
+    distance: f64
+    level: f64
+    touches: u64
+    order: u64
+}
+
+/// an_pivots is smartmoneyconcepts' `swing_highs_lows(7)` with its whole-series de-duplication
+/// (lookahead included), without the first and last 7 bars, which wickworks blanks.
+pub fn an_pivots(b: Bars) -> Vec<AnPivot> {
+    let n = b.len()
+    let pivots: Vec<AnPivot> = []
+    let length = AN_SR_SWING_LENGTH
+    if n < length * 2 + 5 { return pivots }
+    for idx in length * 2 - 1..n {
+        if idx + length >= n { break }
+        let from = idx + 1 - length
+        let to = idx + length + 1
+        let kind: i64 = 0
+        if b.high[idx] == an_highest(b.high, from, to) {
+            kind = 1
+        } else if b.low[idx] == an_lowest(b.low, from, to) {
+            kind = -1
+        }
+        if kind == 0 { continue }
+        let level = if kind == 1 { b.high[idx] } else { b.low[idx] }
+        pivots.push(AnPivot { idx, kind, level, alive: true })
+    }
+    an_dedup_pivots(mut pivots)
+    pivots
+}
+
+/// an_dedup_pivots repeats passes over neighboring pivots of one kind, dropping the weaker, until
+/// a pass drops nothing. Within a pass a dropped pivot takes no part in the next comparison.
+priv fn an_dedup_pivots(mut pivots: Vec<AnPivot>) {
+    while pivots.len() >= 2 {
+        let changed = false
+        for i in 0..pivots.len() - 1 {
+            let a = pivots[i]
+            let c = pivots[i + 1]
+            if !a.alive || !c.alive || a.kind != c.kind { continue }
+            let drop_first = if a.kind == 1 { a.level < c.level } else { a.level > c.level }
+            let victim = if drop_first { i } else { i + 1 }
+            pivots[victim].alive = false
+            changed = true
+        }
+        if !changed { break }
+        let survivors: Vec<AnPivot> = []
+        for p in pivots {
+            if p.alive { survivors.push(p) }
+        }
+        pivots = move survivors
+    }
+}
+
+priv fn an_count_touches(b: Bars, from: u64, level: f64, atr: f64) -> u64 {
+    let tolerance = atr * AN_SR_TOUCH_TOLERANCE_ATR
+    let touches: u64 = 0
+    let last: u64 = 0
+    for i in from..b.len() {
+        if std.f64.abs(b.high[i] - level) > tolerance && std.f64.abs(b.low[i] - level) > tolerance {
+            continue
+        }
+        if touches > 0 && i - last <= AN_SR_TOUCH_SEPARATION_BARS { continue }
+        touches += 1
+        last = i
+    }
+    touches
+}
+
+priv fn an_order_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+/// an_sr_levels returns up to three resistance and three support levels from the 7-bar swings of
+/// the last 500 bars, at least three ATR apart, nearest first.
+pub fn an_sr_levels(b: Bars, price: f64, atr: f64) -> Vec<AnLevel> {
+    let n = b.len()
+    let levels: Vec<AnLevel> = []
+    if !(atr > 0.0) || n < AN_SR_MIN_BARS { return levels }
+    let pivots = an_pivots(b)
+    let from = if n > AN_SR_EVIDENCE_BARS { n - AN_SR_EVIDENCE_BARS } else { 0 }
+    let spacing = atr * AN_SR_SPACING_ATR
+    let placed: Vec<f64> = []
+    let sides: [i64; 2] = [1, -1]
+    for side in sides {
+        let candidates: Vec<AnCandidate> = []
+        for p in pivots {
+            if p.idx < from || p.kind != side { continue }
+            let beyond = if side == 1 { p.level > price } else { p.level < price }
+            if !beyond { continue }
+            let touches = an_count_touches(b, from, p.level, atr)
+            if touches < AN_SR_MIN_TOUCHES { continue }
+            candidates.push(AnCandidate {
+                distance: std.f64.abs(p.level - price), level: p.level, touches, order: candidates.len(),
+            })
+        }
+        candidates.sort_by { (x: AnCandidate, y: AnCandidate) -> std.Ordering =>
+            an_order_f64(x.distance, y.distance).then(x.order.cmp(y.order))
+        }
+        let count: u64 = 0
+        for c in candidates {
+            if count >= AN_SR_MAX_LEVELS_PER_SIDE { break }
+            let crowded = false
+            for p in placed {
+                if std.f64.abs(c.level - p) < spacing { crowded = true }
+            }
+            if crowded { continue }
+            placed.push(c.level)
+            count += 1
+            levels.push(AnLevel {
+                level: c.level,
+                kind: side,
+                distance_pct: an_round(std.f64.abs(price - c.level) / price * 100.0, 3),
+                touches: c.touches,
+            })
+        }
+    }
+    an_sort_levels(mut levels)
+    levels
+}
+
+/// an_sort_levels orders levels by distance, keeping the placement order of equal ones.
+priv fn an_sort_levels(mut levels: Vec<AnLevel>) {
+    for i in 1..levels.len() {
+        let item = levels[i]
+        let j = i
+        while j > 0 && levels[j - 1].distance_pct > item.distance_pct {
+            levels[j] = levels[j - 1]
+            j -= 1
+        }
+        levels[j] = item
+    }
+}

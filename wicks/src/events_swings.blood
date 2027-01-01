@@ -1,0 +1,267 @@
+namespace wicks
+
+priv const EV_DEFAULT_SWING_LENGTH: u64 = 10
+priv const EV_DEFAULT_RANGE_PERCENT: f64 = 0.01
+// The liquidity band is a share of the range of this many bars.
+priv const EV_LIQUIDITY_RANGE_BARS: u64 = 500
+priv const EV_SEARCH_BLOCK: u64 = 64
+
+priv const EV_SWING_HIGH: i64 = 1
+priv const EV_SWING_LOW: i64 = -1
+
+/// EvSwing is a confirmed swing point. `has_prior` and `prior_level` describe the swing before
+/// it in the alternating structure at the time it was confirmed.
+@derive(Copy)
+priv struct EvSwing {
+    idx: u64
+    kind: i64
+    level: f64
+    confirmed: u64
+    has_prior: bool
+    prior_level: f64
+}
+
+/// EvCluster is one liquidity object: swings of one kind within a band around the first.
+@derive(Copy)
+priv struct EvCluster {
+    kind: i64
+    level: f64
+    idx: u64
+    confirmed: u64
+    end: u64
+    swept: Option<u64>
+}
+
+/// ev_trailing_max is the largest of the `width` values ending at each position, missing while
+/// there are fewer.
+priv fn ev_trailing_max(x: [f64], width: u64) -> Vec<f64> {
+    let n = x.len()
+    let out = missing(n)
+    // Positions with decreasing values; `front` is the first one still in the window.
+    let queue: Vec<u64> = Vec.with_capacity<u64>(n)
+    let front: u64 = 0
+    for i in 0..n {
+        while queue.len() > front && x[queue[queue.len() - 1]] <= x[i] { queue.pop() ?? 0 }
+        queue.push(i)
+        if queue[front] + width <= i { front += 1 }
+        if i + 1 >= width { out[i] = x[queue[front]] }
+    }
+    out
+}
+
+priv fn ev_negated(x: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(x.len())
+    for v in x { out.push(-v) }
+    out
+}
+
+/// ev_swings are the swing highs and lows of structure.py's `detect_swings`: a pivot over
+/// `length - 1` bars before and `length` after, confirmed `length` bars later. A swing of the
+/// same kind as the last one is kept only when it is more extreme.
+priv fn ev_swings(b: Bars, length: u64) -> Vec<EvSwing> {
+    let swings: Vec<EvSwing> = []
+    let n = b.len()
+    if length == 0 || length > n / 3 { return swings }
+    let window = length * 2
+    let highest = ev_trailing_max(b.high, window)
+    let lowest = ev_trailing_max(ev_negated(b.low), window)
+    // The last two swings of the structure.
+    let count: u64 = 0
+    let last_kind: i64 = 0
+    let last_level = 0.0
+    let prior_level = 0.0
+    for i in window - 1..n - length {
+        let confirmed = i + length
+        let kind: i64 = 0
+        if b.high[i] == highest[confirmed] {
+            kind = EV_SWING_HIGH
+        } else if -b.low[i] == lowest[confirmed] {
+            kind = EV_SWING_LOW
+        }
+        if kind == 0 { continue }
+        let level = if kind == EV_SWING_HIGH { b.high[i] } else { b.low[i] }
+        if count > 0 && last_kind == kind {
+            let extends = if kind == EV_SWING_HIGH { level > last_level } else { level < last_level }
+            if !extends { continue }
+        } else {
+            count += 1
+            prior_level = last_level
+        }
+        last_kind = kind
+        last_level = level
+        swings.push(EvSwing { idx: i, kind, level, confirmed, has_prior: count > 1, prior_level })
+    }
+    swings
+}
+
+priv fn ev_block_max(x: [f64]) -> Vec<f64> {
+    let n = x.len()
+    let out: Vec<f64> = Vec.filled((n + EV_SEARCH_BLOCK - 1) / EV_SEARCH_BLOCK, std.f64.NEG_INFINITY)
+    for i in 0..n {
+        let block = i / EV_SEARCH_BLOCK
+        out[block] = std.f64.max(out[block], x[i])
+    }
+    out
+}
+
+/// ev_first_reaching is the first position from `from` whose value is at least `target`.
+priv fn ev_first_reaching(x: [f64], block_max: [f64], from: u64, target: f64) -> Option<u64> {
+    let n = x.len()
+    let i = from
+    while i < n {
+        if i % EV_SEARCH_BLOCK == 0 && block_max[i / EV_SEARCH_BLOCK] < target {
+            i += EV_SEARCH_BLOCK
+            continue
+        }
+        if x[i] >= target { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// ev_range is the high-low range of the bars ending at `end` that size the liquidity band.
+priv fn ev_range(b: Bars, end: u64) -> f64 {
+    let start = if end >= EV_LIQUIDITY_RANGE_BARS { end - EV_LIQUIDITY_RANGE_BARS + 1 } else { 0 }
+    let high = b.high[start]
+    let low = b.low[start]
+    for i in start + 1..=end {
+        high = std.f64.max(high, b.high[i])
+        low = std.f64.min(low, b.low[i])
+    }
+    high - low
+}
+
+/// ev_clusters adds the liquidity clusters of one swing kind, as structure.py's `liquidity`.
+/// `reach` is the series that sweeps a band from below: highs, or negated lows.
+priv fn ev_clusters(
+    mut clusters: Vec<EvCluster>,
+    b: Bars,
+    swings: [EvSwing],
+    kind: i64,
+    reach: [f64],
+    range_percent: f64,
+) {
+    let candidates: Vec<EvSwing> = []
+    for swing in swings {
+        if swing.kind == kind { candidates.push(swing) }
+    }
+    let block_max = ev_block_max(reach)
+    let used: Vec<bool> = Vec.filled(candidates.len(), false)
+    for position in 0..candidates.len() {
+        if used[position] { continue }
+        let anchor = candidates[position]
+        let band = range_percent * ev_range(b, anchor.confirmed)
+        let band_low = anchor.level - band
+        let band_high = anchor.level + band
+        let target = if kind == EV_SWING_HIGH { band_high } else { -band_low }
+        let swept = ev_first_reaching(reach, block_max, anchor.idx + 1, target)
+        let members: u64 = 1
+        let confirmed: u64 = 0
+        let end = anchor.idx
+        for other in position + 1..candidates.len() {
+            let candidate = candidates[other]
+            if swept is .Some(at) && candidate.idx >= at { break }
+            if used[other] { continue }
+            if !(band_low <= candidate.level && candidate.level <= band_high) { continue }
+            used[other] = true
+            members += 1
+            if members == 2 { confirmed = candidate.confirmed }
+            end = candidate.idx
+        }
+        if members < 2 { continue }
+        clusters.push(EvCluster { kind, level: anchor.level, idx: anchor.idx, confirmed, end, swept })
+    }
+}
+
+/// liquidity writes the clusters of swing highs and swing lows, ordered by their first swing.
+priv fn liquidity(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let length = param_u64(params, ["swingLength", "swing_length"], EV_DEFAULT_SWING_LENGTH)
+    let range_percent = param_f64(params, ["rangePercent", "range_percent"], EV_DEFAULT_RANGE_PERCENT)
+    let swings = ev_swings(b, length)
+    let clusters: Vec<EvCluster> = []
+    ev_clusters(mut clusters, b, swings, EV_SWING_HIGH, b.high, range_percent)
+    ev_clusters(mut clusters, b, swings, EV_SWING_LOW, ev_negated(b.low), range_percent)
+    // A bar is at most one swing, so `idx` alone orders the clusters.
+    clusters.sort_by_key { c => c.idx }
+    w.begin_array()
+    for c in clusters {
+        ev_begin_event(mut w, b, c.idx)
+        w.key("originAt")
+        w.integer(b.time[c.idx])
+        w.key("confirmedAt")
+        w.integer(b.time[c.confirmed])
+        w.key("observedAsOf")
+        w.integer(b.time[b.len() - 1])
+        w.key("Liquidity")
+        w.integer(c.kind)
+        w.key("Level")
+        w.number(ev_round6(c.level))
+        w.key("End")
+        w.integer(c.end.to_i64())
+        w.key("Swept")
+        if c.swept is .Some(at) { w.integer(at.to_i64()) } else { w.null() }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// ev_round_tenth is numpy's `round(x, 1)`: scale by ten, round half to even, scale back.
+priv fn ev_round_tenth(x: f64) -> f64 {
+    std.f64.round_ties_even(x * 10.0) / 10.0
+}
+
+/// retracements writes one event per bar: how far price has come back over the leg between the
+/// last two confirmed swings, and the deepest it has been since that leg started.
+priv fn retracements(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let length = param_u64(params, ["swingLength", "swing_length"], EV_DEFAULT_SWING_LENGTH)
+    let swings = ev_swings(b, length)
+    let next: u64 = 0
+    let leg: Option<EvSwing> = .None
+    let deep: f64 = 0.0
+    w.begin_array()
+    for i in 0..b.len() {
+        if next < swings.len() && swings[next].confirmed == i {
+            let swing = swings[next]
+            leg = if swing.has_prior { .Some(swing) } else { .None }
+            deep = 0.0
+            next += 1
+        }
+        let direction: i64 = 0
+        let current: f64 = 0.0
+        let deepest: f64 = 0.0
+        if leg is .Some(last) {
+            let span = last.level - last.prior_level
+            current = NA
+            if span != 0.0 {
+                current = if last.kind == EV_SWING_HIGH {
+                    ev_round_tenth((last.level - b.low[i]) / span * 100.0)
+                } else {
+                    ev_round_tenth((b.high[i] - last.level) / -span * 100.0)
+                }
+            }
+            direction = last.kind
+            if current > deep { deep = current }
+            deepest = deep
+        }
+        ev_begin_event(mut w, b, i)
+        ev_field(mut w, "Direction", direction.to_f64())
+        ev_field(mut w, "CurrentRetracement%", current)
+        ev_field(mut w, "DeepestRetracement%", deepest)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+test "trailing max covers the last width values" {
+    let x: Vec<f64> = [3.0, 1.0, 2.0, 0.0]
+    let m = ev_trailing_max(x, 2)
+    assert is_na(m[0]) && m[1] == 3.0 && m[2] == 2.0 && m[3] == 2.0
+}
+
+test "first reaching skips blocks below the target" {
+    let x: Vec<f64> = Vec.filled(200, 0.0)
+    x[150] = 5.0
+    let blocks = ev_block_max(x)
+    assert (ev_first_reaching(x, blocks, 1, 5.0) ?? 0) == 150
+    assert ev_first_reaching(x, blocks, 151, 5.0) is .None
+}

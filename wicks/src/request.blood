@@ -1,0 +1,130 @@
+namespace wicks
+
+/// MAX_SYMBOL_CHARS is the longest `symbol` a request may carry.
+pub const MAX_SYMBOL_CHARS: u64 = 128
+/// MAX_TIMEFRAME_CHARS is the longest `timeframe` a request may carry.
+pub const MAX_TIMEFRAME_CHARS: u64 = 32
+
+/// Spec is one requested output: the key it appears under in the response, the indicator type
+/// and its parameters (a JSON object, empty for `true`).
+pub struct Spec {
+    pub key: str
+    pub kind: str
+    pub params: std.json.Value
+}
+
+/// Request is a parsed compute request. `huge_time` holds the digits of the first bar time past
+/// the i64 range, empty when there is none: wickworks accepts such a request and then fails to
+/// convert the time.
+pub struct Request {
+    pub symbol: str
+    pub timeframe: str
+    pub bars: Bars
+    pub specs: Vec<Spec>
+    pub huge_time: str
+}
+
+/// RequestError is why a request was refused.
+/// - `Issues`: Pydantic validation errors (HTTP 422, or the MCP error text).
+/// - `Schema`: a CLI input problem, with a plain message.
+/// - `Invalid`: a well-formed body the indicators cannot run on (HTTP 400).
+/// - `Unparsable`: a body Python's JSON reader raises a non-decode error on (HTTP 400).
+/// - `Unencodable`: a body wickworks reads but cannot write an answer for (HTTP 500).
+pub enum RequestError {
+    Issues { issues: Vec<SchemaIssue> },
+    Schema { message: str },
+    Invalid { message: str },
+    Unparsable,
+    Unencodable,
+}
+
+priv fn schema(move message: str) -> RequestError { RequestError.Schema { message } }
+
+/// PARSE_FAILED_MESSAGE is FastAPI's answer to a body its JSON reader fails on with an error
+/// other than a decode error.
+pub const PARSE_FAILED_MESSAGE: str = "There was an error parsing the body"
+/// LONE_SURROGATE_MESSAGE explains RequestError.Unencodable outside the server.
+pub const LONE_SURROGATE_MESSAGE: str = "the request holds a lone surrogate escape"
+
+/// request_error_text is a refusal as plain text: the Pydantic ValidationError text for
+/// validation issues, the message otherwise.
+pub fn request_error_text(issues: [SchemaIssue]) -> str { sch_request_text(issues) }
+
+/// huge_time_message is pandas' error for a bar time past the i64 range, which wickworks hits
+/// when it converts the times.
+pub fn huge_time_message(digits: str) -> str { "cannot convert input $digits with the unit 's'" }
+
+/// parse_spec is wickworks' _normalize_spec: `true` runs the type named by the key, an object
+/// gives the parameters and may name another type under `type`.
+priv fn parse_spec(key: str, spec: std.json.Value) -> Spec fails { RequestError } {
+    if spec.as_bool() ?? false {
+        return Spec { key: key.clone(), kind: key.clone(), params: std.json.object().finish() }
+    }
+    let .Object { keys, values } = spec else {
+        fail schema("indicator ${val_py_repr(key)}: spec must be true or an object, got ${val_py_type_name(spec)}")
+    }
+    let kind = key.clone()
+    let params = std.json.object()
+    for slot in val_unique(keys.view_of()) {
+        if keys[slot.first] == "type" {
+            kind = val_py_str(values[slot.last])
+        } else {
+            params.push(keys[slot.first].clone(), values[slot.last].clone())
+        }
+    }
+    Spec { key: key.clone(), kind, params: params.finish() }
+}
+
+/// val_check_label refuses a `symbol` or `timeframe` longer than `limit` characters.
+priv fn val_check_label(name: str, value: str, limit: u64) fails { RequestError } {
+    if std.text.char_count(value) > limit { fail schema("$name: at most $limit characters") }
+}
+
+/// val_check_labels applies the request's length limits to `symbol` and `timeframe`.
+pub fn val_check_labels(symbol: str, timeframe: str) fails { RequestError } {
+    val_check_label("symbol", symbol, MAX_SYMBOL_CHARS)?
+    val_check_label("timeframe", timeframe, MAX_TIMEFRAME_CHARS)?
+}
+
+/// parse_request reads a compute request body as wickworks' FastAPI route does: an empty body
+/// or `null` is a missing body, a byte order mark is skipped, the JSON is read by Python's
+/// rules and the result is validated as ComputeRequest.
+pub fn parse_request(text: str) -> Request fails { RequestError } {
+    if text.is_empty() {
+        fail RequestError.Issues { issues: [sch_body_missing()] }
+    }
+    let source = if text.starts_with(PYJ_BYTE_ORDER_MARK) {
+        text[PYJ_BYTE_ORDER_MARK.len()..text.len()].clone()
+    } else {
+        text.clone()
+    }
+    let body = pyj_loads(source) catch {
+        PyJsonError.Decode { message, position } => {
+            fail RequestError.Issues { issues: [sch_json_invalid(message, position)] }
+        },
+        PyJsonError.Value => fail RequestError.Unparsable,
+        PyJsonError.Surrogate => fail RequestError.Unencodable,
+    }
+    if body.is_null() {
+        fail RequestError.Issues { issues: [sch_body_missing()] }
+    }
+    sch_validate_request(body)?
+}
+
+/// parse_specs reads the `indicators` object of a request: output key to `true` or a params
+/// object, in request order.
+pub fn parse_specs(indicators: std.json.Value) -> Vec<Spec> fails { RequestError } {
+    let .Object { keys, values } = indicators else { fail schema("indicators: must be an object") }
+    let specs: Vec<Spec> = []
+    for slot in val_unique(keys.view_of()) { specs.push(parse_spec(keys[slot.first], values[slot.last])?) }
+    specs
+}
+
+/// parse_specs_text parses `text` as an `indicators` object.
+pub fn parse_specs_text(text: str) -> Vec<Spec> fails { RequestError } {
+    let value = pyj_loads(text) catch {
+        PyJsonError.Decode { message, position } => fail schema("indicators: invalid JSON: $message at character $position"),
+        PyJsonError.Value | PyJsonError.Surrogate => fail schema("indicators: invalid JSON"),
+    }
+    parse_specs(value)?
+}

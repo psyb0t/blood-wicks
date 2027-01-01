@@ -1,0 +1,19 @@
+[
+  {"name": "bands string", "indicators": {"out": {"type": "vwap", "bands": "yes"}}},
+  {"name": "bands number", "indicators": {"out": {"type": "vwap", "bands": 1}}},
+  {"name": "bands null", "indicators": {"out": {"type": "vwap", "bands": null}}},
+  {"name": "bands object", "indicators": {"out": {"type": "vwap", "bands": {}}}},
+  {"name": "bands empty list", "indicators": {"out": {"type": "vwap", "bands": []}}},
+  {"name": "bands six", "indicators": {"out": {"type": "vwap", "bands": [1, 2, 3, 4, 5, 6]}}},
+  {"name": "bands zero item", "indicators": {"out": {"type": "vwap", "bands": [1, 0]}}},
+  {"name": "bands negative item", "indicators": {"out": {"type": "vwap", "bands": [-1]}}},
+  {"name": "bands string item", "indicators": {"out": {"type": "vwap", "bands": ["1"]}}},
+  {"name": "bands bool item", "indicators": {"out": {"type": "vwap", "bands": [true]}}},
+  {"name": "bands null item", "indicators": {"out": {"type": "vwap", "bands": [null]}}},
+  {"name": "bands infinite item", "indicatorsText": "{\"a\": {\"type\": \"vwap\", \"bands\": [1e400]}}"},
+  {"name": "bands above the cap", "indicators": {"out": {"type": "vwap", "bands": [10.5]}}},
+  {"name": "bands first bad item wins", "indicators": {"out": {"type": "vwap", "bands": [11, -1]}}},
+  {"name": "bands true", "indicators": {"out": {"type": "vwap", "bands": true}}, "accepted": true},
+  {"name": "bands false", "indicators": {"out": {"type": "vwap", "bands": false}}, "accepted": true},
+  {"name": "bands five at the cap", "indicators": {"out": {"type": "vwap", "bands": [0.5, 1, 2, 3, 10]}}, "accepted": true}
+]

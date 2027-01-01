@@ -1,0 +1,19 @@
+[
+  {"name": "unknown time frame", "indicators": {"out": {"type": "previousHighLow", "timeFrame": "2H"}}},
+  {"name": "unknown time_frame", "indicators": {"out": {"type": "previousHighLow", "time_frame": "1m "}}},
+  {"name": "timeFrame wins over time_frame", "indicators": {"out": {"type": "previousHighLow", "timeFrame": "x", "time_frame": "1D"}}},
+  {"name": "time frame 15m", "indicators": {"out": {"type": "previousHighLow", "timeFrame": "15m"}}, "accepted": true},
+  {"name": "time frame 15min", "indicators": {"out": {"type": "previousHighLow", "timeFrame": "15min"}}, "accepted": true},
+  {"name": "time frame 30m", "indicators": {"out": {"type": "previousHighLow", "timeFrame": "30m"}}, "accepted": true},
+  {"name": "time frame 30min", "indicators": {"out": {"type": "previousHighLow", "timeFrame": "30min"}}, "accepted": true},
+  {"name": "time frame 1H", "indicators": {"out": {"type": "previousHighLow", "timeFrame": "1H"}}, "accepted": true},
+  {"name": "time frame 1h", "indicators": {"out": {"type": "previousHighLow", "timeFrame": "1h"}}, "accepted": true},
+  {"name": "time frame 4H", "indicators": {"out": {"type": "previousHighLow", "timeFrame": "4H"}}, "accepted": true},
+  {"name": "time frame 4h", "indicators": {"out": {"type": "previousHighLow", "timeFrame": "4h"}}, "accepted": true},
+  {"name": "time frame 1D", "indicators": {"out": {"type": "previousHighLow", "timeFrame": "1D"}}, "accepted": true},
+  {"name": "time frame 1d", "indicators": {"out": {"type": "previousHighLow", "timeFrame": "1d"}}, "accepted": true},
+  {"name": "time frame 1W", "indicators": {"out": {"type": "previousHighLow", "timeFrame": "1W"}}, "accepted": true},
+  {"name": "time frame 1w", "indicators": {"out": {"type": "previousHighLow", "timeFrame": "1w"}}, "accepted": true},
+  {"name": "time frame 1M", "indicators": {"out": {"type": "previousHighLow", "timeFrame": "1M"}}, "accepted": true},
+  {"name": "time frame 1ME", "indicators": {"out": {"type": "previousHighLow", "timeFrame": "1ME"}}, "accepted": true}
+]

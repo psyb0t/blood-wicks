@@ -1,0 +1,16 @@
+**
+!workspace.blood
+!package.lock
+!wicks/package.blood
+!wicks/src/**
+!cli/package.blood
+!cli/*.blood
+!LICENSE
+!THIRD_PARTY.md
+!LICENSES/**
+!pyproject.toml
+!uv.lock
+!Dockerfile.dev
+!website/package.json
+!website/pnpm-lock.yaml
+!website/pnpm-workspace.yaml

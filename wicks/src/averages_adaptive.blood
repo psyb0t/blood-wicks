@@ -1,0 +1,121 @@
+namespace wicks
+
+const MA_KAMA_FAST: u64 = 2
+const MA_KAMA_SLOW: u64 = 30
+
+/// MA_JMA_VOLTY_SPAN is the number of bars jma's running volatility sum averages over.
+const MA_JMA_VOLTY_SPAN: u64 = 10
+
+/// MA_JMA_AVERAGE_BACK is how many bars before the current one jma's mean volatility reaches.
+const MA_JMA_AVERAGE_BACK: u64 = 65
+
+/// MA_JMA_PHASE_RATIO is jma's phase ratio at phase 0, the only phase wickworks passes.
+const MA_JMA_PHASE_RATIO: f64 = 1.5
+
+/// ma_ranges is |close - close `lag` bars back|, missing on the first `lag` bars. As pandas-ta's
+/// `non_zero_range`, one zero difference anywhere adds machine epsilon to all of them.
+priv fn ma_ranges(close: [f64], lag: u64) -> Vec<f64> {
+    let n = close.len()
+    let out = missing(n)
+    let has_zero = false
+    for i in lag..n {
+        out[i] = close[i] - close[i - lag]
+        if out[i] == 0.0 { has_zero = true }
+    }
+    let nudge = if has_zero { std.f64.EPSILON } else { 0.0 }
+    for i in lag..n { out[i] = std.f64.abs(out[i] + nudge) }
+    out
+}
+
+/// kama is Kaufman's adaptive average (fast 2, slow 30), seeded with the mean of the first
+/// `length` bars. pandas-ta wants max(30, length) bars. wickworks raises for length 1.
+pub fn kama(close: [f64], length: u64) -> Vec<f64> {
+    let n = close.len()
+    if length < 2 || n < std.num.max(MA_KAMA_SLOW, length) { return [] }
+    let fast = 2.0 / (MA_KAMA_FAST.to_f64() + 1.0)
+    let slow = 2.0 / (MA_KAMA_SLOW.to_f64() + 1.0)
+    let change = ma_ranges(close, length)
+    let path = ma_rolling_sum(ma_ranges(close, 1), length)
+
+    let share = 1.0 / length.to_f64()
+    let seed = 0.0
+    for i in 0..length { seed += close[i] * share }
+
+    let out = missing(n)
+    out[length - 1] = seed
+    for i in length..n {
+        let x = change[i] / path[i] * (fast - slow) + slow
+        let smoothing = x * x
+        out[i] = smoothing * close[i] + (1.0 - smoothing) * out[i - 1]
+    }
+    out
+}
+
+/// jma is pandas-ta's reconstruction of the Jurik moving average at phase 0.
+pub fn jma(close: [f64], length: u64) -> Vec<f64> {
+    let n = close.len()
+    if length == 0 || n < length { return [] }
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let volty: Vec<f64> = Vec.filled(n, 0.0)
+    let volty_sum: Vec<f64> = Vec.filled(n, 0.0)
+
+    let half = 0.5 * (length - 1).to_f64()
+    let length1 = std.f64.max(std.f64.ln(std.f64.sqrt(half)) / std.f64.ln(2.0) + 2.0, 0.0)
+    let pow1 = std.f64.max(length1 - 2.0, 0.5)
+    let length2 = length1 * std.f64.sqrt(half)
+    let bet = length2 / (length2 + 1.0)
+    let beta = 0.45 * (length - 1).to_f64() / (0.45 * (length - 1).to_f64() + 2.0)
+    let ceiling = std.f64.pow(length1, 1.0 / pow1)
+
+    out[0] = close[0]
+    let ma1 = close[0]
+    let upper = close[0]
+    let lower = close[0]
+    let det0 = 0.0
+    let det1 = 0.0
+
+    for i in 1..n {
+        let price = close[i]
+        let del1 = price - upper
+        let del2 = price - lower
+        let up = std.f64.abs(del1)
+        let down = std.f64.abs(del2)
+        volty[i] = if up != down { std.f64.max(up, down) } else { 0.0 }
+
+        let oldest = if i > MA_JMA_VOLTY_SPAN { i - MA_JMA_VOLTY_SPAN } else { 0 }
+        volty_sum[i] = volty_sum[i - 1] + (volty[i] - volty[oldest]) / MA_JMA_VOLTY_SPAN.to_f64()
+        let from = if i > MA_JMA_AVERAGE_BACK { i - MA_JMA_AVERAGE_BACK } else { 0 }
+        let mean_volty = ma_sum(volty_sum[from..i + 1]) / (i + 1 - from).to_f64()
+        let relative = if mean_volty == 0.0 { 0.0 } else { volty[i] / mean_volty }
+        let ratio = std.f64.max(1.0, std.f64.min(ceiling, relative))
+
+        let power = std.f64.pow(ratio, pow1)
+        let kv = std.f64.pow(bet, std.f64.sqrt(power))
+        upper = if del1 > 0.0 { price } else { price - kv * del1 }
+        lower = if del2 < 0.0 { price } else { price - kv * del2 }
+
+        let alpha = std.f64.pow(beta, power)
+        ma1 = (1.0 - alpha) * price + alpha * ma1
+        det0 = (1.0 - beta) * (price - ma1) + beta * det0
+        let ma2 = ma1 + MA_JMA_PHASE_RATIO * det0
+        det1 = (ma2 - out[i - 1]) * (1.0 - alpha) * (1.0 - alpha) + alpha * alpha * det1
+        out[i] = out[i - 1] + det1
+    }
+    for i in 0..length - 1 { out[i] = NA }
+    out
+}
+
+test "kama holds a flat series" {
+    let x: Vec<f64> = Vec.filled(40, 3.0)
+    let out = kama(x, 10)
+    assert is_na(out[8])
+    assert std.f64.abs(out[39] - 3.0) < 1.0e-12
+    assert kama(x, 1).len() == 0
+}
+
+test "jma holds a flat series" {
+    let x: Vec<f64> = Vec.filled(20, 3.0)
+    let out = jma(x, 7)
+    assert is_na(out[5]) && out[6] == 3.0 && out[19] == 3.0
+    assert jma(x, 1)[19] == 3.0
+}

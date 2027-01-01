@@ -1,0 +1,86 @@
+namespace wicks
+
+/// MA_PAIRWISE_BLOCK is the longest run numpy adds without splitting it in two.
+const MA_PAIRWISE_BLOCK: u64 = 128
+
+/// MA_PAIRWISE_LANES is the number of partial sums numpy keeps inside one block.
+const MA_PAIRWISE_LANES: u64 = 8
+
+/// ma_sum adds `x` in the order numpy's `sum` does (pairwise summation), so that a result which
+/// is compared against zero or against another sum comes out bit for bit the same.
+pub fn ma_sum(x: [f64]) -> f64 {
+    let n = x.len()
+    if n < MA_PAIRWISE_LANES {
+        let total = 0.0
+        for i in 0..n { total += x[i] }
+        return total
+    }
+    if n > MA_PAIRWISE_BLOCK {
+        let half = n / 2
+        half -= half % MA_PAIRWISE_LANES
+        return ma_sum(x[0..half]) + ma_sum(x[half..n])
+    }
+    let lanes: [f64; 8] = [x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]]
+    let whole = n - n % MA_PAIRWISE_LANES
+    loop (start: u64 = MA_PAIRWISE_LANES) {
+        if start >= whole { break }
+        for j in 0..MA_PAIRWISE_LANES { lanes[j] += x[start + j] }
+        continue(start + MA_PAIRWISE_LANES)
+    }
+    let total = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) +
+        ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]))
+    for i in whole..n { total += x[i] }
+    total
+}
+
+/// ma_rolling_sum is pandas `rolling(length).sum()` for `length` of 2 or more: a running sum
+/// with separate compensation for added and removed values. A window holding one repeated value
+/// is that value times its size.
+pub fn ma_rolling_sum(x: [f64], length: u64) -> Vec<f64> {
+    let n = x.len()
+    let out = missing(n)
+    if n == 0 { return out }
+    let total = 0.0
+    let added = 0.0
+    let removed = 0.0
+    let present: u64 = 0
+    let repeats: u64 = 0
+    let previous = x[0]
+    for i in 0..n {
+        if i >= length && !is_na(x[i - length]) {
+            present -= 1
+            let y = -x[i - length] - removed
+            let t = total + y
+            removed = t - total - y
+            total = t
+        }
+        let v = x[i]
+        if !is_na(v) {
+            present += 1
+            let y = v - added
+            let t = total + y
+            added = t - total - y
+            total = t
+            repeats = if v == previous { repeats + 1 } else { 1 }
+            previous = v
+        }
+        if present < length { continue }
+        out[i] = if repeats >= present { previous * present.to_f64() } else { total }
+    }
+    out
+}
+
+test "ma_sum adds short, blocked and split runs" {
+    for n in [3u64, 20, 300] {
+        let x: Vec<f64> = []
+        for i in 0..n { x.push((i + 1).to_f64()) }
+        assert ma_sum(x) == (n * (n + 1) / 2).to_f64()
+    }
+}
+
+test "ma_rolling_sum starts on the first full window" {
+    let x: Vec<f64> = [NA, 1.0, 2.0, 4.0]
+    let s = ma_rolling_sum(x, 2)
+    assert is_na(s[0]) && is_na(s[1])
+    assert s[2] == 3.0 && s[3] == 6.0
+}

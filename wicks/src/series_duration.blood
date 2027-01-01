@@ -1,0 +1,111 @@
+namespace wicks
+
+priv const SER_SECONDS_PER_HOUR: i64 = 3600
+priv const SER_SECONDS_PER_MINUTE: i64 = 60
+/// The largest session offset kept, so that adding it to a bar time cannot overflow.
+priv const SER_MAX_OFFSET_SECONDS: i64 = 1_000_000_000_000
+
+priv fn ser_is_space(c: u8) -> bool { c == ' ' || (c >= '\t' && c <= '\r') }
+
+priv fn ser_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// ser_add_digit appends one decimal digit, saturating at the largest offset.
+priv fn ser_add_digit(total: i64, c: u8) -> i64 {
+    std.num.min(total * 10 + (c - '0').to_i64(), SER_MAX_OFFSET_SECONDS)
+}
+
+/// ser_python_int reads what Python's `int()` accepts in ASCII: an optional sign and digits
+/// with single underscores between them.
+priv fn ser_python_int(s: str) -> Option<i64> {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let i: u64 = 0
+    let sign: i64 = 1
+    if n > 0 && (bytes[0] == '+' || bytes[0] == '-') {
+        if bytes[0] == '-' { sign = -1 }
+        i = 1
+    }
+    let total: i64 = 0
+    let after_digit = false
+    while i < n {
+        if ser_is_digit(bytes[i]) {
+            total = ser_add_digit(total, bytes[i])
+            after_digit = true
+        } else if bytes[i] == '_' && after_digit {
+            after_digit = false
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    if !after_digit { return .None }
+    .Some(sign * total)
+}
+
+/// ser_unit_seconds is the length of the unit `h`, `m` or `s`, in either case.
+priv fn ser_unit_seconds(c: u8) -> Option<i64> {
+    if c == 'h' || c == 'H' { return .Some(SER_SECONDS_PER_HOUR) }
+    if c == 'm' || c == 'M' { return .Some(SER_SECONDS_PER_MINUTE) }
+    if c == 's' || c == 'S' { return .Some(1) }
+    .None
+}
+
+/// ser_unit_duration reads a whole run of `<digits><unit>` terms such as "1h30m".
+priv fn ser_unit_duration(s: str) -> Option<i64> {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    if n == 0 { return .None }
+    let i: u64 = 0
+    let total: i64 = 0
+    while i < n {
+        if !ser_is_digit(bytes[i]) { return .None }
+        let amount: i64 = 0
+        while i < n && ser_is_digit(bytes[i]) {
+            amount = ser_add_digit(amount, bytes[i])
+            i += 1
+        }
+        while i < n && ser_is_space(bytes[i]) { i += 1 }
+        if i == n { return .None }
+        let .Some(unit) = ser_unit_seconds(bytes[i]) else { return .None }
+        let seconds = std.num.min(amount, SER_MAX_OFFSET_SECONDS / unit) * unit
+        total = std.num.min(total + seconds, SER_MAX_OFFSET_SECONDS)
+        i += 1
+    }
+    .Some(total)
+}
+
+/// ser_parse_duration_text is wickworks' `parse_duration` for a string: a Go-style duration or
+/// a number of seconds, with a leading sign over the whole of it. Text it refuses reads as 0;
+/// validation has already rejected such a request.
+pub fn ser_parse_duration_text(text: str) -> i64 {
+    let s: str = text.trim().clone()
+    if s.is_empty() { return 0 }
+    let sign: i64 = 1
+    if s.starts_with("+") || s.starts_with("-") {
+        if s.starts_with("-") { sign = -1 }
+        let rest: str = s[1..s.len()].clone()
+        s = rest.trim().clone()
+    }
+    if ser_python_int(s) is .Some(seconds) { return sign * seconds }
+    sign * (ser_unit_duration(s) ?? 0)
+}
+
+/// ser_parse_duration is wickworks' `parse_duration` for a parameter value, in seconds. A
+/// number is truncated, and a boolean counts as Python counts it, 1 or 0.
+pub fn ser_parse_duration(value: std.json.Value) -> i64 {
+    if value.as_bool() is .Some(on) { return if on { 1 } else { 0 } }
+    if value.as_str() is .Some(text) { return ser_parse_duration_text(text) }
+    let .Some(x) = value.as_f64() else { return 0 }
+    let limit = SER_MAX_OFFSET_SECONDS.to_f64()
+    std.f64.max(-limit, std.f64.min(x, limit)).to_i64()
+}
+
+test "durations read as wickworks reads them" {
+    assert ser_parse_duration_text("6h32m11s") == 23_531
+    assert ser_parse_duration_text("-1h30m") == -5400
+    assert ser_parse_duration_text(" 3600 ") == 3600
+    assert ser_parse_duration_text("-5H") == -18_000
+    assert ser_parse_duration_text("--5") == 5
+    assert ser_parse_duration_text("1h 30m") == 0
+    assert ser_parse_duration_text("") == 0
+}

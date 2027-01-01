@@ -1,0 +1,84 @@
+namespace wicks
+
+/// CSV_BYTE_ORDER_MARK may open a CSV file saved by a spreadsheet; it is skipped.
+priv const CSV_BYTE_ORDER_MARK: str = "\u{feff}"
+
+/// parse_csv_bars reads bars from CSV text with a header row naming `time`, `open`, `high`,
+/// `low`, `close` and, optionally, `volume` in any order. A missing volume column reads as 0.
+/// Each bar is checked the same way a JSON request's bars are.
+pub fn parse_csv_bars(text: str) -> Bars fails { RequestError } {
+    let body = if text.starts_with(CSV_BYTE_ORDER_MARK) { text[CSV_BYTE_ORDER_MARK.len()..text.len()] } else { text }
+    let lines = body.lines()
+    if lines.len() == 0 { fail RequestError.Schema { message: "csv: missing header row" } }
+    let header = lines[0].trim().split(",")
+    let columns: Vec<u64> = Vec.filled(6, std.u64.MAX)
+    for i in 0..header.len() {
+        let name = std.text.ascii_lower_str(header[i].trim())
+        let slot: u64 = match name {
+            "time" => 0,
+            "open" => 1,
+            "high" => 2,
+            "low" => 3,
+            "close" => 4,
+            "volume" => 5,
+            _ => std.u64.MAX,
+        }
+        if slot != std.u64.MAX { columns[slot] = i }
+    }
+    for c in 0..5 {
+        if columns[c] == std.u64.MAX {
+            fail RequestError.Schema { message: "csv: header needs time, open, high, low and close" }
+        }
+    }
+    let bars = Bars.with_capacity(lines.len())
+    for row in 1..lines.len() {
+        let line = lines[row].trim()
+        if line.is_empty() { continue }
+        let cells = line.split(",")
+        let values: Vec<f64> = Vec.filled(6, 0.0)
+        for c in 0..6 {
+            if columns[c] == std.u64.MAX { continue }
+            let .Some(cell) = cells.get_cloned(columns[c]) else {
+                fail RequestError.Schema { message: "csv line ${row + 1}: too few columns" }
+            }
+            values[c] = std.num.parse_f64(cell.trim()) catch {
+                std.Malformed { .. } => fail RequestError.Schema { message: "csv line ${row + 1}: not a number" }
+            }
+        }
+        let index = bars.len()
+        check_bar(bars, values[0], values[1], values[2], values[3], values[4], values[5], index)?
+        bars.push(values[0].to_i64(), values[1], values[2], values[3], values[4], values[5])
+    }
+    bars
+}
+
+/// check_bar applies wickworks' bar rules to one bar at position `index`.
+pub fn check_bar(bars: Bars, time: f64, open: f64, high: f64, low: f64, close: f64, volume: f64, index: u64) fails { RequestError } {
+    let values: [f64; 6] = [time, open, high, low, close, volume]
+    for v in values {
+        if !std.f64.is_finite(v) {
+            fail RequestError.Schema { message: "bars[$index]: values must be finite numbers" }
+        }
+    }
+    if time < 0.0 || time != std.f64.trunc(time) {
+        fail RequestError.Schema { message: "bars[$index].time: must be a whole number of seconds" }
+    }
+    if open <= 0.0 || high <= 0.0 || low <= 0.0 || close <= 0.0 {
+        fail RequestError.Schema { message: "bars[$index]: open, high, low and close must be greater than 0" }
+    }
+    if volume < 0.0 { fail RequestError.Schema { message: "bars[$index].volume: must be greater than or equal to 0" } }
+    if high < low { fail RequestError.Schema { message: "bars[$index]: high must be greater than or equal to low" } }
+    if open < low || open > high { fail RequestError.Schema { message: "bars[$index]: open must be between low and high" } }
+    if close < low || close > high { fail RequestError.Schema { message: "bars[$index]: close must be between low and high" } }
+    let count = bars.len()
+    if count > 0 && time.to_i64() <= bars.time[count - 1] {
+        fail RequestError.Schema { message: "bars: bar times must be strictly increasing and unique" }
+    }
+}
+
+test "csv bars read in header order" {
+    let text = "time,close,open,high,low,volume\n1,1.5,1.0,2.0,0.5,10\n2,1.6,1.5,1.7,1.4,0\n"
+    let b = parse_csv_bars(text)?
+    assert b.len() == 2
+    assert b.close[0] == 1.5 && b.open[1] == 1.5 && b.volume[0] == 10.0
+}

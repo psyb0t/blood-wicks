@@ -1,0 +1,287 @@
+namespace wicks
+
+// wickworks' validation.py: the parameters each type takes, their value rules and the rules
+// between them. Messages are wickworks' own.
+
+/// VAL_PERIODS lists the previousHighLow time frames, in wickworks' order.
+priv const VAL_PERIODS: [str; 14] = [
+    "15m", "15min", "30m", "30min", "1H", "1h", "4H", "4h", "1D", "1d", "1W", "1w", "1M", "1ME",
+]
+
+/// VAL_SESSIONS lists the session names, sorted as wickworks prints them.
+priv const VAL_SESSIONS: [str; 9] = [
+    "Asian kill zone", "Custom", "London", "London open kill zone", "New York",
+    "New York kill zone", "Sydney", "Tokyo", "london close kill zone",
+]
+
+priv const VAL_MAX_BANDS: u64 = 5
+priv const VAL_MAX_BAND_MULTIPLIER: f64 = 10.0
+
+priv fn val_invalid(key: str, message: str) -> ComputeError {
+    ComputeError.Invalid { message: "indicator ${val_py_repr(key)}: $message" }
+}
+
+/// val_crash is the error for a value that makes wickworks' validation itself raise, with the
+/// exception's text.
+priv fn val_crash(message: str) -> ComputeError {
+    ComputeError.Internal { message: message.clone() }
+}
+
+/// val_is_allowed reports whether type `kind` takes a parameter called `name`.
+priv fn val_is_allowed(kind: str, name: str) -> bool {
+    match kind {
+        "rsi" | "ema" | "sma" | "atr" | "mfi" | "adx" | "donchian" | "willr" | "roc" | "mom"
+        | "natr" | "cmf" | "vwma" | "hma" | "wma" | "dema" | "tema" | "t3" | "kama" | "alma"
+        | "linreg" | "jma" | "zlma" | "rma" | "fwma" | "swma" | "sinwma" | "trima" | "aroon"
+        | "vortex" => name == "length",
+        "bbands" => name == "length" || name == "std",
+        "cci" => name == "length" || name == "c",
+        "kc" => match name {
+            "length" | "scalar" | "atrLength" | "atr_length" => true,
+            _ => false,
+        },
+        "vwap" => match name {
+            "anchor" | "sessionOffset" | "session_offset" | "bands" => true,
+            _ => false,
+        },
+        "macd" | "kvo" | "tsi" => name == "fast" || name == "slow" || name == "signal",
+        "stoch" => match name {
+            "k" | "d" | "smoothK" | "smooth_k" | "smooth" => true,
+            _ => false,
+        },
+        "uo" => name == "fast" || name == "medium" || name == "slow",
+        "adosc" => name == "fast" || name == "slow",
+        "supertrend" => name == "length" || name == "multiplier",
+        "psar" => match name {
+            "af" | "step" | "max" | "maxAf" => true,
+            _ => false,
+        },
+        "ichimoku" => name == "tenkan" || name == "kijun" || name == "senkou",
+        "stochrsi" => match name {
+            "length" | "rsiLength" | "rsi_length" | "k" | "d" => true,
+            _ => false,
+        },
+        "chandelierExit" => match name {
+            "length" | "atrLength" | "atr_length" | "multiplier" => true,
+            _ => false,
+        },
+        "fisher" | "trix" => name == "length" || name == "signal",
+        "squeeze" => match name {
+            "bbLength" | "bb_length" | "kcLength" | "kc_length" | "bbStd" | "bb_std" | "kcScalar"
+            | "kc_scalar" => true,
+            _ => false,
+        },
+        "orderBlocks" | "fvg" | "fvgs" | "bosChoch" | "swingLevels" => name == "history",
+        "liquidity" => match name {
+            "swingLength" | "swing_length" | "rangePercent" | "range_percent" => true,
+            _ => false,
+        },
+        "previousHighLow" => name == "timeFrame" || name == "time_frame",
+        "sessions" => match name {
+            "session" | "startTime" | "start_time" | "endTime" | "end_time" => true,
+            _ => false,
+        },
+        "retracements" => name == "swingLength" || name == "swing_length",
+        "levels" | "position" | "slope" => match name {
+            "vwapAnchor" | "vwap_anchor" | "vwapSessionOffset" | "vwap_session_offset" => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn val_is_positive_integer(v: std.json.Value) -> bool {
+    if !v.is_number() { return false }
+    let text = std.json.Value.encode(v)
+    val_is_int_literal(text) && !text.starts_with("-") && text != "0"
+}
+
+priv fn val_is_positive_number(v: std.json.Value) -> bool {
+    if !v.is_number() { return false }
+    let .Some(x) = v.as_f64() else { return false }
+    std.f64.is_finite(x) && x > 0.0
+}
+
+priv fn val_check_bands(key: str, v: std.json.Value) fails { ComputeError } {
+    if v.is_bool() { return }
+    let shape = "bands must be true, false or a non-empty list of numbers"
+    let .List { items } = v else { fail val_invalid(key, shape) }
+    if items.len() == 0 { fail val_invalid(key, shape) }
+    if items.len() > VAL_MAX_BANDS {
+        fail val_invalid(key, "bands must hold at most $VAL_MAX_BANDS multipliers")
+    }
+    for i in 0..items.len() {
+        if val_int_overflows_float(items[i]) { fail val_crash(CRASH_INT_TO_FLOAT_TEXT) }
+        if !val_is_positive_number(items[i]) {
+            fail val_invalid(key, "bands must be a positive finite number")
+        }
+        if (items[i].as_f64() ?? 0.0) > VAL_MAX_BAND_MULTIPLIER {
+            fail val_invalid(key, "bands multipliers must not exceed 10")
+        }
+    }
+}
+
+/// val_check_value applies the rule that goes with a parameter's name.
+priv fn val_check_value(key: str, name: str, v: std.json.Value) fails { ComputeError } {
+    match name {
+        "length" | "fast" | "medium" | "slow" | "signal" | "k" | "d" | "smoothK" | "smooth_k"
+        | "smooth" | "tenkan" | "kijun" | "senkou" | "rsiLength" | "rsi_length" | "atrLength"
+        | "atr_length" | "bbLength" | "bb_length" | "kcLength" | "kc_length" | "swingLength"
+        | "swing_length" => {
+            if !val_is_positive_integer(v) {
+                fail val_invalid(key, "$name must be a positive integer")
+            }
+        },
+        "c" | "std" | "multiplier" | "scalar" | "af" | "step" | "max" | "maxAf" | "bbStd" | "bb_std"
+        | "kcScalar" | "kc_scalar" | "rangePercent" | "range_percent" => {
+            if val_int_overflows_float(v) { fail val_crash(CRASH_INT_TO_FLOAT_TEXT) }
+            if !val_is_positive_number(v) {
+                fail val_invalid(key, "$name must be a positive finite number")
+            }
+        },
+        "timeFrame" | "time_frame" | "session" | "startTime" | "start_time" | "endTime" | "end_time" => {
+            let text = v.as_str() ?? ""
+            if val_strip(text, true).is_empty() {
+                fail val_invalid(key, "$name must be a non-empty string")
+            }
+        },
+        "bands" => val_check_bands(key, v)?,
+        "history" => {
+            if !v.is_bool() { fail val_invalid(key, "$name must be a boolean") }
+        },
+        "anchor" | "vwapAnchor" | "vwap_anchor" => {
+            match v.as_str() ?? "" {
+                "D" | "W" | "M" => {},
+                _ => fail val_invalid(key, "$name must be one of: D, W, M"),
+            }
+        },
+        "sessionOffset" | "session_offset" | "vwapSessionOffset" | "vwap_session_offset" => {
+            if val_duration_crash(v) is .Some(message) { fail val_crash(message) }
+            if !val_is_duration(v) { fail val_invalid(key, "$name is not a valid duration") }
+        },
+        _ => {},
+    }
+}
+
+/// val_integer_text is the digits of a positive integer parameter, or of its default. Text
+/// keeps integers of any size comparable.
+priv fn val_integer_text(params: std.json.Value, name: str, fallback: u64) -> str {
+    let .Some(v) = param(params, [name.clone()]) else { return "$fallback" }
+    std.json.Value.encode(v)
+}
+
+/// val_is_below compares two positive integers written without leading zeros.
+priv fn val_is_below(a: str, b: str) -> bool {
+    a.len() < b.len() || (a.len() == b.len() && a < b)
+}
+
+priv fn val_check_fast_slow(
+    key: str,
+    params: std.json.Value,
+    fast_default: u64,
+    slow_default: u64,
+) fails { ComputeError } {
+    let fast = val_integer_text(params, "fast", fast_default)
+    let slow = val_integer_text(params, "slow", slow_default)
+    if !val_is_below(fast, slow) { fail val_invalid(key, "fast must be less than slow") }
+}
+
+/// val_is_session_time reports whether `s` is wickworks' UTC HH:MM pattern.
+priv fn val_is_session_time(s: str) -> bool {
+    let chars: Vec<u32> = []
+    let at: u64 = 0
+    while at < s.len() && chars.len() <= 5 {
+        let d = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        chars.push(c)
+        at += d.len
+    }
+    if chars.len() != 5 || chars[2] != 58 { return false }
+    let early = (chars[0] == 48 || chars[0] == 49) && val_is_digit(chars[1])
+    let late = chars[0] == 50 && chars[1] >= 48 && chars[1] <= 51
+    (early || late) && chars[3] >= 48 && chars[3] <= 53 && val_is_digit(chars[4])
+}
+
+priv fn val_check_session(key: str, params: std.json.Value) fails { ComputeError } {
+    let session = param_str(params, ["session"], "London")
+    if !VAL_SESSIONS.to_vec().contains(session) {
+        let supported = std.text.join(VAL_SESSIONS.to_vec(), ", ")
+        fail val_invalid(key, "session must be one of: $supported")
+    }
+    let start = param(params, ["startTime", "start_time"])
+    let end = param(params, ["endTime", "end_time"])
+    if start is .Some(v) && !val_is_session_time(v.as_str() ?? "") {
+        fail val_invalid(key, "startTime must use UTC HH:MM")
+    }
+    if end is .Some(v) && !val_is_session_time(v.as_str() ?? "") {
+        fail val_invalid(key, "endTime must use UTC HH:MM")
+    }
+    let custom = session == "Custom"
+    if custom && (start.is_none() || end.is_none()) {
+        fail val_invalid(key, "Custom session requires startTime and endTime")
+    }
+    if !custom && (start.is_some() || end.is_some()) {
+        fail val_invalid(key, "startTime and endTime are only valid for Custom session")
+    }
+}
+
+/// val_check_together applies the rules that involve more than one parameter or a default.
+priv fn val_check_together(key: str, kind: str, params: std.json.Value) fails { ComputeError } {
+    match kind {
+        "macd" => val_check_fast_slow(key, params, 12, 26)?,
+        "adosc" => val_check_fast_slow(key, params, 3, 10)?,
+        "kvo" => val_check_fast_slow(key, params, 34, 55)?,
+        "tsi" => val_check_fast_slow(key, params, 13, 25)?,
+        "uo" => {
+            let fast = val_integer_text(params, "fast", 7)
+            let medium = val_integer_text(params, "medium", 14)
+            let slow = val_integer_text(params, "slow", 28)
+            if !val_is_below(fast, medium) || !val_is_below(medium, slow) {
+                fail val_invalid(key, "fast, medium, and slow must increase")
+            }
+        },
+        "ichimoku" => {
+            let tenkan = val_integer_text(params, "tenkan", 9)
+            let kijun = val_integer_text(params, "kijun", 26)
+            let senkou = val_integer_text(params, "senkou", 52)
+            if !val_is_below(tenkan, kijun) || !val_is_below(kijun, senkou) {
+                fail val_invalid(key, "tenkan, kijun, and senkou must increase")
+            }
+        },
+        "psar" => {
+            if param_f64(params, ["af", "step"], 0.02) > param_f64(params, ["max", "maxAf"], 0.2) {
+                fail val_invalid(key, "step must not exceed max")
+            }
+        },
+        "liquidity" => {
+            if param_f64(params, ["rangePercent", "range_percent"], 0.01) > 1.0 {
+                fail val_invalid(key, "rangePercent must not exceed 1")
+            }
+        },
+        "previousHighLow" => {
+            let frame = param_str(params, ["timeFrame", "time_frame"], "1D")
+            if !VAL_PERIODS.to_vec().contains(frame) {
+                let supported = std.text.join(VAL_PERIODS.to_vec(), ", ")
+                fail val_invalid(key, "timeFrame must be one of: $supported")
+            }
+        },
+        "sessions" => val_check_session(key, params)?,
+        _ => {},
+    }
+}
+
+/// validate_params refuses unknown or invalid parameters for one requested output, with
+/// wickworks' messages.
+pub fn validate_params(key: str, kind: str, params: std.json.Value) fails { ComputeError } {
+    let .Object { keys, values } = params else { return }
+    let unknown: Vec<str> = []
+    for i in 0..keys.len() {
+        if !val_is_allowed(kind, keys[i]) { unknown.push(keys[i].clone()) }
+    }
+    if unknown.len() > 0 {
+        unknown.sort()
+        fail val_invalid(key, "unknown parameters: ${std.text.join(unknown, ", ")}")
+    }
+    for i in 0..keys.len() { val_check_value(key, keys[i], values[i])? }
+    val_check_together(key, kind, params)?
+}

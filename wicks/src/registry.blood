@@ -1,0 +1,52 @@
+namespace wicks
+
+/// KINDS lists every indicator type, in wickworks' registry order.
+pub const KINDS: [str; 67] = [
+    "rsi", "ema", "sma", "atr", "mfi", "vwap", "macd", "stoch", "adx", "bbands", "donchian",
+    "willr", "cci", "roc", "mom", "natr", "uo", "obv", "ad", "cmf", "adosc", "vwma",
+    "hma", "wma", "dema", "tema", "t3", "kama", "alma", "linreg", "jma", "zlma", "rma", "fwma",
+    "swma", "sinwma", "trima",
+    "supertrend", "psar", "ichimoku", "aroon", "kc", "vortex", "stochrsi", "kvo",
+    "chandelierExit", "fisher", "trix", "tsi", "squeeze",
+    "orderBlocks", "fvg", "fvgs", "bosChoch", "swingLevels", "srLevels", "recentRange",
+    "liquidity", "previousHighLow", "sessions", "retracements",
+    "price", "levels", "momentum", "volume", "position", "slope",
+]
+
+/// is_known reports whether `kind` is a registered indicator type.
+pub fn is_known(kind: str) -> bool {
+    for k in KINDS {
+        if k == kind { return true }
+    }
+    false
+}
+
+/// run_indicator computes one requested output and writes its JSON value. Each group's
+/// dispatcher returns false for a type it does not own.
+pub fn run_indicator(mut ctx: Context, kind: str, params: std.json.Value, mut w: JsonWriter) {
+    if run_series(mut ctx, kind, params, mut w) { return }
+    if run_averages(mut ctx, kind, params, mut w) { return }
+    if run_multi(mut ctx, kind, params, mut w) { return }
+    if run_events(mut ctx, kind, params, mut w) { return }
+    if run_analysis(mut ctx, kind, params, mut w) { return }
+    w.null()
+}
+
+/// snake_to_camel turns `a_b_c` into `aBC` the way wickworks rewrites every response key:
+/// split on `_`, keep the first part, upper-case the first letter of each later part.
+pub fn snake_to_camel(s: str) -> str {
+    if !s.contains("_") { return s.clone() }
+    let parts = s.split("_")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let p = parts[i]
+        if p.is_empty() { continue }
+        let cut: u64 = 1
+        while !p.is_char_boundary(cut) { cut += 1 }
+        let head: str = p[0..cut].clone()
+        let tail: str = p[cut..p.len()].clone()
+        out.push(std.text.ascii_upper_str(head))
+        out.push(tail)
+    }
+    out
+}

@@ -1,0 +1,724 @@
+namespace wicks
+
+// Pydantic 2.13's validation of wickworks' ComputeRequest and of the MCP compute tool's
+// arguments: the same errors, in the same order, rendered the two ways wickworks shows them
+// (FastAPI's 422 JSON and Pydantic's ValidationError text).
+
+priv const SCH_TITLE_REQUEST: str = "ComputeRequest"
+priv const SCH_DOCS_URL: str = "https://errors.pydantic.dev/2.13/v/"
+priv const SCH_BODY: str = "body"
+/// SCH_REPR_MAX is the longest input_value Pydantic prints whole; longer ones keep
+/// SCH_REPR_HEAD bytes from the start and SCH_REPR_TAIL from the end.
+priv const SCH_REPR_MAX: u64 = 50
+priv const SCH_REPR_HEAD: u64 = 25
+priv const SCH_REPR_TAIL: u64 = 24
+/// SCH_MAX_ECHO_DEPTH is how many nested lists and objects an echoed 422 input may hold before
+/// FastAPI's jsonable_encoder raises RecursionError and Starlette answers 500. Measured under
+/// uvicorn on Python 3.12.
+priv const SCH_MAX_ECHO_DEPTH: u64 = 969
+/// SCH_I64_LIMIT is 2^63, the first float an i64 cannot hold.
+priv const SCH_I64_LIMIT: f64 = 9223372036854775808.0
+
+priv const SCH_FIELD_REQUIRED: str = "Field required"
+priv const SCH_EXTRA_FORBIDDEN: str = "Extra inputs are not permitted"
+priv const SCH_NOT_STRING: str = "Input should be a valid string"
+priv const SCH_NOT_LIST: str = "Input should be a valid list"
+priv const SCH_NOT_DICT: str = "Input should be a valid dictionary"
+priv const SCH_NOT_BAR: str = "Input should be a valid dictionary or instance of Bar"
+priv const SCH_NOT_MODEL: str = "Input should be a valid dictionary or object to extract fields from"
+priv const SCH_NOT_INT: str = "Input should be a valid integer"
+priv const SCH_INT_FRACTION: str = "Input should be a valid integer, got a number with a fractional part"
+priv const SCH_INT_PARSING: str = "Input should be a valid integer, unable to parse string as an integer"
+priv const SCH_INT_SIZE: str = "Unable to parse input string as an integer, exceeded maximum size"
+priv const SCH_NOT_FINITE: str = "Input should be a finite number"
+priv const SCH_NOT_NUMBER: str = "Input should be a valid number"
+priv const SCH_FLOAT_PARSING: str = "Input should be a valid number, unable to parse string as a number"
+priv const SCH_GREATER_THAN_ZERO: str = "Input should be greater than 0"
+priv const SCH_AT_LEAST_ZERO: str = "Input should be greater than or equal to 0"
+priv const SCH_HIGH_BELOW_LOW: str = "Value error, high must be greater than or equal to low"
+priv const SCH_OPEN_OUTSIDE: str = "Value error, open must be between low and high"
+priv const SCH_CLOSE_OUTSIDE: str = "Value error, close must be between low and high"
+priv const SCH_TIMES_UNORDERED: str = "Value error, bar times must be strictly increasing and unique"
+priv const SCH_JSON_INVALID: str = "JSON decode error"
+
+/// SCH_VALUE_ERROR_CTX is the ctx FastAPI writes for a validator's ValueError: the exception
+/// object encodes as an empty object.
+priv const SCH_VALUE_ERROR_CTX: str = "{\"error\":{}}"
+
+/// SchemaLoc is one step of an error's location: a field name or a list index.
+pub enum SchemaLoc {
+    Key { name: str },
+    Index { at: u64 },
+}
+
+/// SchemaIssue is one Pydantic validation error: its type, location, message, the input it
+/// refused and its ctx as JSON text (empty when it has none).
+pub struct SchemaIssue {
+    pub kind: str
+    pub loc: Vec<SchemaLoc>
+    pub msg: str
+    pub input: std.json.Value
+    pub ctx: str
+}
+
+/// SchemaArguments are the MCP compute tool's arguments once Pydantic accepted them.
+pub struct SchemaArguments {
+    pub bars: std.json.Value
+    pub indicators: std.json.Value
+    pub timeframe: str
+    pub symbol: str
+}
+
+priv fn sch_key(name: str) -> SchemaLoc { SchemaLoc.Key { name: name.clone() } }
+
+priv fn sch_issue(kind: str, move loc: Vec<SchemaLoc>, msg: str, move input: std.json.Value, ctx: str) -> SchemaIssue {
+    SchemaIssue { kind: kind.clone(), loc, msg: msg.clone(), input, ctx: ctx.clone() }
+}
+
+priv fn sch_field_loc(name: str) -> Vec<SchemaLoc> {
+    let loc: Vec<SchemaLoc> = []
+    loc.push(sch_key(name))
+    loc
+}
+
+priv fn sch_bar_loc(index: u64) -> Vec<SchemaLoc> {
+    let loc = sch_field_loc("bars")
+    loc.push(SchemaLoc.Index { at: index })
+    loc
+}
+
+priv fn sch_bar_field_loc(index: u64, name: str) -> Vec<SchemaLoc> {
+    let loc = sch_bar_loc(index)
+    loc.push(sch_key(name))
+    loc
+}
+
+/// SchTime is a bar time Pydantic accepted: an i64, or a larger integer as its digits.
+priv enum SchTime {
+    Small { n: i64 },
+    Big { digits: str },
+}
+
+/// sch_time_not_after reports whether `current` is less than or equal to `previous`.
+priv fn sch_time_not_after(previous: SchTime, current: SchTime) -> bool {
+    match previous {
+        SchTime.Small { n } => {
+            let a = n
+            match current {
+                SchTime.Small { n } => n <= a,
+                SchTime.Big { .. } => false,
+            }
+        },
+        SchTime.Big { digits } => {
+            let a = digits
+            match current {
+                SchTime.Small { .. } => true,
+                SchTime.Big { digits } => digits.len() < a.len() || (digits.len() == a.len() && digits <= a),
+            }
+        },
+    }
+}
+
+/// sch_digits_time is the time a run of decimal digits stands for.
+priv fn sch_digits_time(digits: str) -> SchTime {
+    let n = std.num.parse_i64(digits) catch {
+        std.Malformed { .. } => return SchTime.Big { digits: digits.clone() },
+        std.Overflow { .. } => return SchTime.Big { digits: digits.clone() },
+    }
+    SchTime.Small { n }
+}
+
+/// sch_is_special_float_text reports whether Pydantic reads the string as an infinity or NaN.
+priv fn sch_is_special_float_text(text: str) -> bool {
+    let s = std.text.ascii_lower_str(val_strip(text, false))
+    if s.starts_with("+") || s.starts_with("-") {
+        let rest: str = s[1..s.len()].clone()
+        s = rest
+    }
+    s == "inf" || s == "infinity" || s == "nan"
+}
+
+/// sch_time reads a bar's `time` as Pydantic's `int` field with `ge=0`. None after recording
+/// an issue.
+priv fn sch_time(v: std.json.Value, index: u64, mut issues: Vec<SchemaIssue>) -> Option<SchTime> {
+    let loc = sch_bar_field_loc(index, "time")
+    let negative = false
+    let read: Option<SchTime> = .None
+    if v.as_bool() is .Some(b) {
+        read = .Some(SchTime.Small { n: if b { 1 } else { 0 } })
+    } else if v.as_str() is .Some(s) {
+        let .Some(parsed) = val_int_text(s) else {
+            issues.push(sch_issue("int_parsing", loc, SCH_INT_PARSING, v.clone(), ""))
+            return .None
+        }
+        if parsed.digits.len() > VAL_INT_MAX_DIGITS {
+            issues.push(sch_issue("int_parsing_size", loc, SCH_INT_SIZE, v.clone(), ""))
+            return .None
+        }
+        negative = parsed.negative
+        read = .Some(sch_digits_time(parsed.digits))
+    } else if v is .Number { value } {
+        if v.as_i64() is .Some(n) {
+            negative = n < 0
+            read = .Some(SchTime.Small { n })
+        } else if val_is_int_literal(value.text) {
+            negative = value.text.starts_with("-")
+            let digits: str = if negative { value.text[1..value.text.len()].clone() } else { value.text.clone() }
+            read = .Some(SchTime.Big { digits })
+        } else {
+            let x = pyj_float(v) ?? std.f64.INFINITY
+            if !std.f64.is_finite(x) {
+                issues.push(sch_issue("finite_number", loc, SCH_NOT_FINITE, v.clone(), ""))
+                return .None
+            }
+            if x != std.f64.trunc(x) {
+                issues.push(sch_issue("int_from_float", loc, SCH_INT_FRACTION, v.clone(), ""))
+                return .None
+            }
+            if std.f64.abs(x) >= SCH_I64_LIMIT {
+                issues.push(sch_issue("int_parsing_size", loc, SCH_INT_SIZE, v.clone(), ""))
+                return .None
+            }
+            negative = x < 0.0
+            read = .Some(SchTime.Small { n: x.to_i64() })
+        }
+    } else {
+        issues.push(sch_issue("int_type", loc, SCH_NOT_INT, v.clone(), ""))
+        return .None
+    }
+    if negative {
+        issues.push(sch_issue("greater_than_equal", loc, SCH_AT_LEAST_ZERO, v.clone(), "{\"ge\":0}"))
+        return .None
+    }
+    read
+}
+
+/// sch_float reads a bar price or volume as Pydantic's `float` field with
+/// `allow_inf_nan=False`, then applies `gt=0` (prices) or `ge=0` (volume).
+priv fn sch_float(v: std.json.Value, index: u64, name: str, is_volume: bool, mut issues: Vec<SchemaIssue>) -> Option<f64> {
+    let loc = sch_bar_field_loc(index, name)
+    let x: f64 = 0.0
+    if v.as_bool() is .Some(b) {
+        x = if b { 1.0 } else { 0.0 }
+    } else if v.as_str() is .Some(s) {
+        if val_parse_float(s) is .Some(parsed) {
+            x = parsed
+        } else if sch_is_special_float_text(s) {
+            x = std.f64.NAN
+        } else {
+            issues.push(sch_issue("float_parsing", loc, SCH_FLOAT_PARSING, v.clone(), ""))
+            return .None
+        }
+    } else if v.is_number() {
+        let .Some(parsed) = pyj_float(v) else {
+            issues.push(sch_issue("float_type", loc, SCH_NOT_NUMBER, v.clone(), ""))
+            return .None
+        }
+        x = parsed
+    } else {
+        issues.push(sch_issue("float_type", loc, SCH_NOT_NUMBER, v.clone(), ""))
+        return .None
+    }
+    if !std.f64.is_finite(x) {
+        issues.push(sch_issue("finite_number", loc, SCH_NOT_FINITE, v.clone(), ""))
+        return .None
+    }
+    if is_volume && x < 0.0 {
+        issues.push(sch_issue("greater_than_equal", loc, SCH_AT_LEAST_ZERO, v.clone(), "{\"ge\":0.0}"))
+        return .None
+    }
+    if !is_volume && x <= 0.0 {
+        issues.push(sch_issue("greater_than", loc, SCH_GREATER_THAN_ZERO, v.clone(), "{\"gt\":0.0}"))
+        return .None
+    }
+    .Some(x)
+}
+
+/// SCH_BAR_FIELDS lists a bar's fields in the order Pydantic checks them.
+priv const SCH_BAR_FIELDS: [str; 6] = ["time", "open", "high", "low", "close", "volume"]
+
+priv fn sch_bar_slot(key: str) -> u64 {
+    match key {
+        "time" => 0,
+        "open" => 1,
+        "high" => 2,
+        "low" => 3,
+        "close" => 4,
+        "volume" => 5,
+        _ => std.u64.MAX,
+    }
+}
+
+/// SchBars collects the bars Pydantic accepted and what the times check needs.
+priv struct SchBars {
+    bars: Bars
+    previous: Option<SchTime>
+    unordered: bool
+    huge_time: str
+}
+
+/// sch_bar validates one bar as Pydantic's Bar model: fields, then extra keys, then the
+/// geometry checks when the fields passed.
+priv fn sch_bar(bar: std.json.Value, index: u64, mut out: SchBars, mut issues: Vec<SchemaIssue>) {
+    let .Object { keys, values } = bar else {
+        issues.push(sch_issue("model_type", sch_bar_loc(index), SCH_NOT_BAR, bar.clone(), "{\"class_name\":\"Bar\"}"))
+        return
+    }
+    let none = std.u64.MAX
+    // A repeated key keeps its last value, as a Python dict does.
+    let at: [u64; 6] = [none, none, none, none, none, none]
+    let has_extra = false
+    for i in 0..keys.len() {
+        let slot = sch_bar_slot(keys[i])
+        if slot == none { has_extra = true } else { at[slot] = i }
+    }
+    let before = issues.len()
+    let time: Option<SchTime> = .None
+    let prices: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for f in 0..6 {
+        if at[f] == none {
+            issues.push(sch_issue("missing", sch_bar_field_loc(index, SCH_BAR_FIELDS[f]), SCH_FIELD_REQUIRED, bar.clone(), ""))
+            continue
+        }
+        if f == 0 {
+            time = sch_time(values[at[0]], index, mut issues)
+            continue
+        }
+        if sch_float(values[at[f]], index, SCH_BAR_FIELDS[f], f == 5, mut issues) is .Some(x) { prices[f] = x }
+    }
+    if has_extra {
+        for slot in val_unique(keys.view_of()) {
+            let key = keys[slot.first]
+            if sch_bar_slot(key) != none { continue }
+            issues.push(sch_issue("extra_forbidden", sch_bar_field_loc(index, key), SCH_EXTRA_FORBIDDEN, values[slot.last].clone(), ""))
+        }
+    }
+    if issues.len() != before { return }
+    let open = prices[1]
+    let high = prices[2]
+    let low = prices[3]
+    let close = prices[4]
+    let geometry = if high < low {
+        SCH_HIGH_BELOW_LOW
+    } else if !(low <= open && open <= high) {
+        SCH_OPEN_OUTSIDE
+    } else if !(low <= close && close <= high) {
+        SCH_CLOSE_OUTSIDE
+    } else {
+        ""
+    }
+    if geometry != "" {
+        issues.push(sch_issue("value_error", sch_bar_loc(index), geometry, bar.clone(), SCH_VALUE_ERROR_CTX))
+        return
+    }
+    let .Some(current) = time else { return }
+    if out.previous is .Some(previous) {
+        if sch_time_not_after(previous, current) { out.unordered = true }
+    }
+    let stored: i64 = std.i64.MAX
+    if current is SchTime.Small { n } { stored = n }
+    if current is SchTime.Big { digits } {
+        if out.huge_time == "" { out.huge_time = digits.clone() }
+    }
+    out.previous = .Some(current)
+    out.bars.push(stored, open, high, low, close, prices[5])
+}
+
+/// sch_label validates `symbol` or `timeframe`: a string of at most `limit` characters.
+priv fn sch_label(v: std.json.Value, name: str, limit: u64, mut issues: Vec<SchemaIssue>) -> str {
+    let .Some(s) = v.as_str() else {
+        issues.push(sch_issue("string_type", sch_field_loc(name), SCH_NOT_STRING, v.clone(), ""))
+        return ""
+    }
+    if std.text.char_count(s) > limit {
+        issues.push(sch_issue("string_too_long", sch_field_loc(name), "String should have at most $limit characters", v.clone(), "{\"max_length\":$limit}"))
+        return ""
+    }
+    s
+}
+
+/// sch_indicators runs wickworks' validate_indicator_specs, then the `dict` check.
+priv fn sch_indicators(v: std.json.Value, mut issues: Vec<SchemaIssue>) {
+    let .Object { keys, values } = v else {
+        issues.push(sch_issue("dict_type", sch_field_loc("indicators"), SCH_NOT_DICT, v.clone(), ""))
+        return
+    }
+    for slot in val_unique(keys.view_of()) {
+        let spec = values[slot.last]
+        if (spec.as_bool() ?? false) || spec.is_object() { continue }
+        let msg = "Value error, indicator ${val_py_repr(keys[slot.first])} must be true or an object"
+        issues.push(sch_issue("value_error", sch_field_loc("indicators"), msg, v.clone(), SCH_VALUE_ERROR_CTX))
+        return
+    }
+}
+
+priv fn sch_is_request_field(key: str) -> bool {
+    key == "symbol" || key == "timeframe" || key == "bars" || key == "indicators"
+}
+
+/// sch_validate_request validates a decoded body as wickworks' ComputeRequest and builds the
+/// request from it.
+pub fn sch_validate_request(body: std.json.Value) -> Request fails { RequestError } {
+    let issues: Vec<SchemaIssue> = []
+    let .Object { keys, values } = body else {
+        issues.push(sch_issue("model_attributes_type", [], SCH_NOT_MODEL, body.clone(), ""))
+        fail RequestError.Issues { issues }
+    }
+    let none = std.u64.MAX
+    let symbol_at = none
+    let timeframe_at = none
+    let bars_at = none
+    let indicators_at = none
+    let has_extra = false
+    let slots = val_unique(keys.view_of())
+    for slot in slots {
+        match keys[slot.first] {
+            "symbol" => { symbol_at = slot.last },
+            "timeframe" => { timeframe_at = slot.last },
+            "bars" => { bars_at = slot.last },
+            "indicators" => { indicators_at = slot.last },
+            _ => { has_extra = true },
+        }
+    }
+    let symbol = ""
+    if symbol_at != none { symbol = sch_label(values[symbol_at], "symbol", MAX_SYMBOL_CHARS, mut issues) }
+    let timeframe = ""
+    if timeframe_at != none { timeframe = sch_label(values[timeframe_at], "timeframe", MAX_TIMEFRAME_CHARS, mut issues) }
+    let out = SchBars { bars: Bars.with_capacity(0), previous: .None, unordered: false, huge_time: "" }
+    if bars_at == none {
+        issues.push(sch_issue("missing", sch_field_loc("bars"), SCH_FIELD_REQUIRED, body.clone(), ""))
+    } else if !values[bars_at].is_array() {
+        issues.push(sch_issue("list_type", sch_field_loc("bars"), SCH_NOT_LIST, values[bars_at].clone(), ""))
+    } else {
+        let count = values[bars_at].len()
+        out.bars = Bars.with_capacity(count)
+        for i in 0..count {
+            let .Some(bar) = values[bars_at].at_view(i) else { break }
+            sch_bar(bar, i, mut out, mut issues)
+        }
+    }
+    if indicators_at != none { sch_indicators(values[indicators_at], mut issues) }
+    if has_extra {
+        for slot in slots {
+            if sch_is_request_field(keys[slot.first]) { continue }
+            issues.push(sch_issue("extra_forbidden", sch_field_loc(keys[slot.first]), SCH_EXTRA_FORBIDDEN, values[slot.last].clone(), ""))
+        }
+    }
+    if issues.len() > 0 { fail RequestError.Issues { issues } }
+    if out.unordered {
+        issues.push(sch_issue("value_error", [], SCH_TIMES_UNORDERED, body.clone(), SCH_VALUE_ERROR_CTX))
+        fail RequestError.Issues { issues }
+    }
+    let specs: Vec<Spec> = []
+    if indicators_at != none { specs = parse_specs(values[indicators_at])? }
+    Request { symbol, timeframe, bars: out.bars, specs, huge_time: out.huge_time }
+}
+
+/// sch_pre_parse is FastMCP's pre_parse_json for one argument: a string that holds JSON other
+/// than a string, number or bool stands for that JSON.
+priv fn sch_pre_parse(v: std.json.Value) -> std.json.Value {
+    let .Some(text) = v.as_str() else { return v.clone() }
+    let decoded = pyj_loads(text) catch {
+        PyJsonError.Decode { .. } | PyJsonError.Value | PyJsonError.Surrogate => return v.clone(),
+    }
+    if decoded.is_str() || decoded.is_number() || decoded.is_bool() { return v.clone() }
+    decoded
+}
+
+/// sch_validate_arguments validates the MCP compute tool's arguments as FastMCP does: the
+/// pre-parse of `bars` and `indicators`, then the computeArguments model. Unknown arguments are
+/// ignored.
+pub fn sch_validate_arguments(args: std.json.Value) -> SchemaArguments fails { RequestError } {
+    let issues: Vec<SchemaIssue> = []
+    let bars = std.json.Value.Null
+    let indicators = std.json.Value.Null
+    let timeframe = ""
+    let symbol = ""
+    let has_bars = false
+    let has_indicators = false
+    if args is .Object { keys, values } {
+        for slot in val_unique(keys.view_of()) {
+            let value = values[slot.last]
+            match keys[slot.first] {
+                "bars" => {
+                    bars = sch_pre_parse(value)
+                    has_bars = true
+                },
+                "indicators" => {
+                    indicators = sch_pre_parse(value)
+                    has_indicators = true
+                },
+                "timeframe" => {
+                    if value.as_str() is .Some(s) { timeframe = s } else {
+                        issues.push(sch_issue("string_type", sch_field_loc("timeframe"), SCH_NOT_STRING, value.clone(), ""))
+                    }
+                },
+                "symbol" => {
+                    if value.as_str() is .Some(s) { symbol = s } else {
+                        issues.push(sch_issue("string_type", sch_field_loc("symbol"), SCH_NOT_STRING, value.clone(), ""))
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    // Pydantic reports the fields in declaration order: bars, indicators, timeframe, symbol.
+    let ordered: Vec<SchemaIssue> = []
+    if !has_bars {
+        ordered.push(sch_issue("missing", sch_field_loc("bars"), SCH_FIELD_REQUIRED, args.clone(), ""))
+    } else if bars is .List { items } {
+        for i in 0..items.len() {
+            if !items[i].is_object() {
+                ordered.push(sch_issue("dict_type", sch_bar_loc(i), SCH_NOT_DICT, items[i].clone(), ""))
+            }
+        }
+    } else {
+        ordered.push(sch_issue("list_type", sch_field_loc("bars"), SCH_NOT_LIST, bars.clone(), ""))
+    }
+    if !has_indicators {
+        ordered.push(sch_issue("missing", sch_field_loc("indicators"), SCH_FIELD_REQUIRED, args.clone(), ""))
+    } else if !indicators.is_object() {
+        ordered.push(sch_issue("dict_type", sch_field_loc("indicators"), SCH_NOT_DICT, indicators.clone(), ""))
+    }
+    for name in ["timeframe", "symbol"] {
+        for issue in issues {
+            if issue.loc[0] is SchemaLoc.Key { name: field } {
+                if field == name { ordered.push(issue.clone()) }
+            }
+        }
+    }
+    if ordered.len() > 0 { fail RequestError.Issues { issues: ordered } }
+    SchemaArguments { bars, indicators, timeframe, symbol }
+}
+
+/// sch_unencodable reports whether FastAPI fails to write a value back: it holds NaN or an
+/// infinity, which Python's json.dumps refuses when allow_nan is off, or it nests deeper than
+/// SCH_MAX_ECHO_DEPTH, where FastAPI's jsonable_encoder runs out of recursion. `depth` counts the
+/// containers around `v`.
+priv fn sch_unencodable(v: std.json.Value, depth: u64) -> bool {
+    if v is .List { items } {
+        if depth >= SCH_MAX_ECHO_DEPTH { return true }
+        for i in 0..items.len() {
+            if sch_unencodable(items[i], depth + 1) { return true }
+        }
+        return false
+    }
+    if v is .Object { values, .. } {
+        if depth >= SCH_MAX_ECHO_DEPTH { return true }
+        for i in 0..values.len() {
+            if sch_unencodable(values[i], depth + 1) { return true }
+        }
+        return false
+    }
+    if !v.is_number() { return false }
+    let .Some(x) = pyj_float(v) else { return false }
+    !std.f64.is_finite(x)
+}
+
+/// sch_push_py_string writes a string as Python's json.dumps does with ensure_ascii off.
+priv fn sch_push_py_string(mut out: str, text: str) {
+    out.push("\"")
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != '"' && b != '\\' && b >= 0x20 { continue }
+        if i > start { out.push(text[start..i]) }
+        let escape = match b {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            _ => "",
+        }
+        if escape == "" {
+            out.push("\\u00")
+            out.push(std.text.fmt_hex_u64(b.to_u64(), 2))
+        } else {
+            out.push(escape)
+        }
+        start = i + 1
+    }
+    if start < text.len() { out.push(text[start..text.len()]) }
+    out.push("\"")
+}
+
+/// sch_push_py_json writes a value json.loads produced back as Python's json.dumps does with
+/// compact separators. Callers check sch_unencodable first.
+priv fn sch_push_py_json(mut out: str, v: std.json.Value) {
+    if v.is_null() {
+        out.push("null")
+    } else if v.as_bool() is .Some(b) {
+        out.push(if b { "true" } else { "false" })
+    } else if v.as_str() is .Some(s) {
+        sch_push_py_string(mut out, s)
+    } else if v is .Number { value } {
+        if !val_is_int_literal(value.text) {
+            out.push(val_py_float(v))
+        } else if value.text == "-0" {
+            out.push("0")
+        } else {
+            out.push(value.text)
+        }
+    } else if v is .List { items } {
+        out.push("[")
+        for i in 0..items.len() {
+            if i > 0 { out.push(",") }
+            sch_push_py_json(mut out, items[i])
+        }
+        out.push("]")
+    } else if v is .Object { keys, values } {
+        out.push("{")
+        let first = true
+        for slot in val_unique(keys.view_of()) {
+            if !first { out.push(",") }
+            first = false
+            sch_push_py_string(mut out, keys[slot.first])
+            out.push(":")
+            sch_push_py_json(mut out, values[slot.last])
+        }
+        out.push("}")
+    }
+}
+
+/// sch_detail_json is FastAPI's 422 body for the issues: `{"detail":[...]}` with `body` before
+/// each location. None when FastAPI cannot encode an input (see sch_unencodable): Starlette then
+/// answers 500.
+pub fn sch_detail_json(issues: [SchemaIssue]) -> Option<str> {
+    for issue in issues {
+        if sch_unencodable(issue.input, 0) { return .None }
+    }
+    let out = "{\"detail\":["
+    for i in 0..issues.len() {
+        let issue = issues[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"type\":")
+        sch_push_py_string(mut out, issue.kind)
+        out.push(",\"loc\":[\"$SCH_BODY\"")
+        for part in issue.loc {
+            out.push(",")
+            match part {
+                SchemaLoc.Key { name } => sch_push_py_string(mut out, name),
+                SchemaLoc.Index { at } => out.push("$at"),
+            }
+        }
+        out.push("],\"msg\":")
+        sch_push_py_string(mut out, issue.msg)
+        out.push(",\"input\":")
+        sch_push_py_json(mut out, issue.input)
+        if issue.ctx != "" {
+            out.push(",\"ctx\":")
+            out.push(issue.ctx)
+        }
+        out.push("}")
+    }
+    out.push("]}")
+    .Some(out)
+}
+
+/// sch_truncate shortens an input_value the way pydantic-core does: past SCH_REPR_MAX bytes it
+/// keeps the head and the tail around `...`, on character boundaries.
+priv fn sch_truncate(repr: str) -> str {
+    if repr.len() <= SCH_REPR_MAX { return repr.clone() }
+    let head = SCH_REPR_HEAD
+    while !repr.is_char_boundary(head) { head -= 1 }
+    let tail = repr.len() - SCH_REPR_TAIL
+    while !repr.is_char_boundary(tail) { tail += 1 }
+    "${repr[0..head]}...${repr[tail..repr.len()]}"
+}
+
+/// sch_text is str() of Pydantic's ValidationError for the issues of model `title`.
+pub fn sch_text(issues: [SchemaIssue], title: str) -> str {
+    let count = issues.len()
+    let plural = if count == 1 { "" } else { "s" }
+    let lines: Vec<str> = []
+    lines.push("$count validation error$plural for $title")
+    for issue in issues {
+        if issue.loc.len() > 0 {
+            let parts: Vec<str> = []
+            for part in issue.loc {
+                match part {
+                    SchemaLoc.Key { name } => parts.push(name.clone()),
+                    SchemaLoc.Index { at } => parts.push("$at"),
+                }
+            }
+            lines.push(std.text.join(parts, "."))
+        }
+        let repr = sch_truncate(val_py_value_repr(issue.input))
+        lines.push("  ${issue.msg} [type=${issue.kind}, input_value=$repr, input_type=${val_py_type_name(issue.input)}]")
+        lines.push("    For further information visit $SCH_DOCS_URL${issue.kind}")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// sch_request_text is the ValidationError text for issues of the ComputeRequest model.
+pub fn sch_request_text(issues: [SchemaIssue]) -> str { sch_text(issues, SCH_TITLE_REQUEST) }
+
+/// sch_json_invalid is FastAPI's issue for a body json.loads refused.
+pub fn sch_json_invalid(message: str, position: u64) -> SchemaIssue {
+    let loc: Vec<SchemaLoc> = []
+    loc.push(SchemaLoc.Index { at: position })
+    let ctx = "{\"error\":"
+    sch_push_py_string(mut ctx, message)
+    ctx.push("}")
+    sch_issue("json_invalid", loc, SCH_JSON_INVALID, std.json.object().finish(), ctx)
+}
+
+/// sch_body_missing is FastAPI's issue for an empty or `null` body.
+pub fn sch_body_missing() -> SchemaIssue {
+    sch_issue("missing", [], SCH_FIELD_REQUIRED, std.json.Value.Null, "")
+}
+
+/// sch_body_not_json is FastAPI's issue for a body whose content type is not JSON: the body
+/// reaches the model as a string.
+pub fn sch_body_not_json(text: str) -> SchemaIssue {
+    sch_issue("model_attributes_type", [], SCH_NOT_MODEL, std.json.Value.Str { value: text.clone() }, "")
+}
+
+priv fn sch_issues_of(text: str) -> Vec<SchemaIssue> {
+    let body = pyj_loads(text) catch {
+        PyJsonError.Decode { .. } | PyJsonError.Value | PyJsonError.Surrogate => return [],
+    }
+    sch_validate_request(body) catch {
+        RequestError.Issues { issues } => return issues,
+        RequestError.Schema { .. } | RequestError.Invalid { .. } | RequestError.Unparsable | RequestError.Unencodable => return [],
+    }
+    []
+}
+
+test "issues follow pydantic's field, extra and geometry order" {
+    let issues = sch_issues_of(r#"{"aa":2,"symbol":3,"bars":[{"zz":1,"time":1},{"time":1,"open":3.0,"high":2.0,"low":0.5,"close":1.5,"volume":3}]}"#)
+    assert issues.len() == 9
+    assert issues[0].kind == "string_type"
+    assert issues[1].kind == "missing"
+    assert issues[5].kind == "missing"
+    assert issues[6].kind == "extra_forbidden"
+    assert issues[7].msg == SCH_OPEN_OUTSIDE
+    assert issues[8].kind == "extra_forbidden"
+}
+
+test "422 body and pydantic text match wickworks" {
+    let issues = sch_issues_of(r#"{"bars":[{"time":1,"open":0,"high":2,"low":1,"close":1,"volume":3}]}"#)
+    let body = sch_detail_json(issues) ?? ""
+    assert body == r#"{"detail":[{"type":"greater_than","loc":["body","bars",0,"open"],"msg":"Input should be greater than 0","input":0,"ctx":{"gt":0.0}}]}"#
+    let text = sch_request_text(issues)
+    assert text == "1 validation error for ComputeRequest\nbars.0.open\n  Input should be greater than 0 [type=greater_than, input_value=0, input_type=int]\n    For further information visit https://errors.pydantic.dev/2.13/v/greater_than"
+}
+
+test "long reprs keep a head and a tail" {
+    assert sch_truncate("'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'") == "'zzzzzzzzzzzzzzzzzzzzzzzz...zzzzzzzzzzzzzzzzzzzzzzz'"
+}
+
+test "a NaN input makes the 422 body unencodable" {
+    let issues = sch_issues_of(r#"{"bars":[{"time":NaN,"open":1,"high":2,"low":1,"close":1,"volume":3}]}"#)
+    assert issues.len() == 1
+    assert sch_detail_json(issues) is .None
+}
+
+test "unordered times fail after every field passed" {
+    let issues = sch_issues_of(r#"{"bars":[{"time":2,"open":1,"high":2,"low":1,"close":1,"volume":3},{"time":"2","open":1,"high":2,"low":1,"close":1,"volume":3}]}"#)
+    assert issues.len() == 1
+    assert issues[0].msg == SCH_TIMES_UNORDERED
+}

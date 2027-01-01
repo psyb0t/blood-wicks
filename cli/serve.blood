@@ -1,0 +1,43 @@
+namespace wicks_cli
+
+priv const SERVE_USAGE: str = "Usage: wicks serve (configured by PORT, HOST, LOG_LEVEL, MAX_BARS, MIN_BARS, WORKERS)"
+
+priv const SERVE_OK: u8 = 0
+priv const SERVE_FAILED: u8 = 1
+priv const SERVE_BAD_USAGE: u8 = 2
+
+/// serve runs the HTTP service: REST on `/` and MCP on `/mcp`, configured by the environment,
+/// until SIGINT or SIGTERM.
+pub fn serve(args: [str]) -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Stdio,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Signals,
+        std.sys.Random,
+        std.tasks.Tasks,
+    } {
+    if args.len() > 1 {
+        std.sys.Stdio.eprintln(SERVE_USAGE)
+        return SERVE_BAD_USAGE
+    }
+    let host = serve_host()
+    let settings = serve_settings()
+    let cfg = serve_server_config(host, settings)
+    let _ = cfg.address() catch {
+        e => {
+            std.sys.Stdio.eprintln("serve: HOST must be an IPv4 address or localhost ($e)")
+            return SERVE_FAILED
+        },
+    }
+    let port = cfg.port
+    let clean = aichteeteapee.serbewr.run(cfg, serve_app(settings)) catch {
+        e => {
+            std.sys.Stdio.eprintln("serve: could not listen on $host:$port ($e)")
+            return SERVE_FAILED
+        },
+    }
+    if clean { SERVE_OK } else { SERVE_FAILED }
+}

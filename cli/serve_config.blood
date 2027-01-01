@@ -1,0 +1,107 @@
+namespace wicks_cli
+
+priv const DEFAULT_HOST: str = "0.0.0.0"
+priv const DEFAULT_PORT: u16 = 8000
+priv const DEFAULT_MAX_BARS: i64 = 5000
+priv const DEFAULT_WORKERS: i64 = 2
+/// DRAIN_MS is how long a stopping server waits for open connections.
+priv const DRAIN_MS: u64 = 5000
+/// The request bytes allowed per bar when a body is capped. A bar with full precision numbers
+/// and indented JSON fits well within it.
+priv const BODY_BYTES_PER_BAR: u64 = 512
+priv const BODY_SLACK_BYTES: u64 = 1048576
+priv const BODY_LIMIT_BYTES: u64 = 1073741824
+
+priv const ENV_HOST: str = "HOST"
+priv const ENV_PORT: str = "PORT"
+priv const ENV_MAX_BARS: str = "MAX_BARS"
+priv const ENV_WORKERS: str = "WORKERS"
+priv const ENV_LOG_LEVEL: str = "LOG_LEVEL"
+
+priv const LOG_FIELD_VERSION: str = "version"
+priv const LOG_FIELD_MAX_BARS: str = "max_bars"
+priv const LOG_FIELD_MIN_BARS: str = "min_bars"
+priv const LOG_FIELD_MAX_BODY: str = "max_body_bytes"
+
+/// ServeSettings are the limits the handler checks on every request.
+@derive(Copy)
+priv struct ServeSettings {
+    max_bars: i64
+    min_bars: u64
+    max_body: u64
+}
+
+priv fn serve_env(name: str) -> str needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return "" }
+    raw.trim()
+}
+
+priv fn serve_env_int(name: str, fallback: i64) -> i64 needs { std.sys.Env } {
+    std.num.parse_i64(serve_env(name)) catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn serve_port() -> u16 needs { std.sys.Env } {
+    let port = std.num.parse_u16(serve_env(ENV_PORT)) catch {
+        std.Malformed { .. } => DEFAULT_PORT,
+        std.Overflow { .. } => DEFAULT_PORT,
+    }
+    if port == 0 { DEFAULT_PORT } else { port }
+}
+
+priv fn serve_body_limit(max_bars: i64) -> u64 {
+    if max_bars <= 0 { return BODY_SLACK_BYTES }
+    let bars = max_bars.to_u64()
+    if bars > (BODY_LIMIT_BYTES - BODY_SLACK_BYTES) / BODY_BYTES_PER_BAR { return BODY_LIMIT_BYTES }
+    bars * BODY_BYTES_PER_BAR + BODY_SLACK_BYTES
+}
+
+priv fn serve_host() -> str needs { std.sys.Env } {
+    let host = serve_env(ENV_HOST)
+    if host == "" { return DEFAULT_HOST }
+    host
+}
+
+/// serve_level reads LOG_LEVEL as wickworks' Python logging does. An unknown or empty name means
+/// INFO, and CRITICAL hides every line, because the server writes nothing above ERROR.
+priv fn serve_level(name: str) -> aichteeteapee.serbewr.LogLevel {
+    match std.text.ascii_upper_str(name) {
+        "DEBUG" => .Debug,
+        "WARNING" | "WARN" => .Warn,
+        "ERROR" => .Error,
+        "CRITICAL" => .Off,
+        _ => .Info,
+    }
+}
+
+priv fn serve_settings() -> ServeSettings needs { std.sys.Env } {
+    let max_bars = serve_env_int(ENV_MAX_BARS, DEFAULT_MAX_BARS)
+    ServeSettings { max_bars, min_bars: min_bars(), max_body: serve_body_limit(max_bars) }
+}
+
+priv fn serve_number_field(key: str, value: str) -> aichteeteapee.serbewr.LogField {
+    aichteeteapee.serbewr.LogField { key: key.clone(), value: .Number { value: std.json.Number { text: value.clone() } } }
+}
+
+/// serve_server_config is the server's configuration from the environment: HOST, PORT, WORKERS
+/// and LOG_LEVEL, with the body cap `settings` derive from MAX_BARS. The `listening` line also
+/// carries the version and the limits.
+priv fn serve_server_config(host: str, settings: ServeSettings) -> aichteeteapee.serbewr.Config needs { std.sys.Env } {
+    let workers = serve_env_int(ENV_WORKERS, DEFAULT_WORKERS)
+    let fields: Vec<aichteeteapee.serbewr.LogField> = []
+    fields.push(aichteeteapee.serbewr.field(LOG_FIELD_VERSION, wicks.SRV_VERSION))
+    fields.push(serve_number_field(LOG_FIELD_MAX_BARS, "${settings.max_bars}"))
+    fields.push(aichteeteapee.serbewr.int_field(LOG_FIELD_MIN_BARS, settings.min_bars))
+    fields.push(aichteeteapee.serbewr.int_field(LOG_FIELD_MAX_BODY, settings.max_body))
+    aichteeteapee.serbewr.Config {
+        host: host.clone(),
+        port: serve_port(),
+        workers: if workers < 1 { 1 } else { workers.to_u64() },
+        max_body: settings.max_body,
+        drain_ms: DRAIN_MS,
+        log_level: serve_level(serve_env(ENV_LOG_LEVEL)),
+        start_fields: fields,
+    }
+}

@@ -1,0 +1,165 @@
+namespace wicks
+
+priv const MO_PERCENT: f64 = 100.0
+
+// Fisher transform constants, from pandas-ta.
+priv const MO_FISHER_INPUT_WEIGHT: f64 = 0.66
+priv const MO_FISHER_MEMORY_WEIGHT: f64 = 0.67
+priv const MO_FISHER_LIMIT: f64 = 0.99
+priv const MO_FISHER_CLAMP: f64 = 0.999
+priv const MO_FISHER_MIN_RANGE: f64 = 0.001
+
+/// mo_rsi is pandas-ta's `rsi(length)`.
+priv fn mo_rsi(close: [f64], length: u64) -> Vec<f64> {
+    let n = close.len()
+    let gains = missing(n)
+    let losses = missing(n)
+    for i in 1..n {
+        let change = close[i] - close[i - 1]
+        gains[i] = if change < 0.0 { 0.0 } else { change }
+        losses[i] = if change > 0.0 { 0.0 } else { change }
+    }
+    let gain = mo_rma(gains, length)
+    let loss = mo_rma(losses, length)
+    for i in 0..n { gain[i] = MO_PERCENT * gain[i] / (gain[i] + std.f64.abs(loss[i])) }
+    gain
+}
+
+/// stochrsi is the stochastic of the RSI, smoothed twice.
+priv fn stochrsi(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let length = param_u64(params, ["length"], 14)
+    let rsi_length = param_u64(params, ["rsiLength", "rsi_length"], 14)
+    let k = param_u64(params, ["k"], 3)
+    let d = param_u64(params, ["d"], 3)
+    let n = b.len()
+    // A smoothing of 1 makes pandas-ta raise, so wickworks has no values for it.
+    if length > n || rsi_length > n || length + rsi_length + 2 > n || k == 1 || d == 1 {
+        mo_write_empty(mut w, ["k", "d"])
+        return
+    }
+    let rsi = mo_rsi(b.close, rsi_length)
+    let lowest = mo_rolling_extreme(rsi, length, length, false)
+    let highest = mo_rolling_extreme(rsi, length, length, true)
+    let spread = mo_non_zero_diff(highest, lowest)
+    let stoch = missing(n)
+    for i in 0..n { stoch[i] = MO_PERCENT * (rsi[i] - lowest[i]) / spread[i] }
+    let fast = mo_convolved_sma(stoch, k)
+    let slow = mo_convolved_sma(fast, d)
+    mo_write_pair(mut w, "k", fast, "d", slow)
+}
+
+/// kvo is the Klinger volume oscillator: the difference of two EMAs of volume signed by the
+/// direction of the typical price, and an EMA of that difference. Each average starts on the
+/// first bar that has an input.
+priv fn kvo(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let fast = param_u64(params, ["fast"], 34)
+    let slow = param_u64(params, ["slow"], 55)
+    let signal = param_u64(params, ["signal"], 13)
+    let n = b.len()
+    if slow > n || signal > n || slow + signal > n {
+        mo_write_empty(mut w, ["kvo", "signal"])
+        return
+    }
+    let price = typical_price(b)
+    let flow = Vec.with_capacity<f64>(n - 1)
+    for i in 1..n {
+        let change = price[i] - price[i - 1]
+        let sign = if change > 0.0 { 1.0 } else if change < 0.0 { -1.0 } else { change }
+        flow.push(b.volume[i] * sign)
+    }
+    let quick = mo_ema(flow, fast)
+    let slower = mo_ema(flow, slow)
+    let oscillator = missing(n)
+    for i in 1..n { oscillator[i] = quick[i - 1] - slower[i - 1] }
+    let smoothed = mo_ema(oscillator.view_of()[slow..n], signal)
+    let line = missing(n)
+    for i in slow..n { line[i] = smoothed[i - slow] }
+    mo_write_pair(mut w, "kvo", oscillator, "signal", line)
+}
+
+/// fisher is the Fisher transform of the median price's place in its recent range; `signal`
+/// is the same line `signal` bars later.
+priv fn fisher(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let length = param_u64(params, ["length"], 9)
+    let signal = param_u64(params, ["signal"], 1)
+    let n = b.len()
+    if length > n || signal > n {
+        mo_write_empty(mut w, ["fisher", "signal"])
+        return
+    }
+    let median = Vec.with_capacity<f64>(n)
+    for i in 0..n { median.push(0.5 * (b.high[i] + b.low[i])) }
+    let highest = mo_rolling_extreme(median, length, length, true)
+    let lowest = mo_rolling_extreme(median, length, length, false)
+    let spread = mo_non_zero_diff(highest, lowest)
+    let line = missing(n)
+    line[length - 1] = 0.0
+    let v = 0.0
+    for i in length..n {
+        let range = if spread[i] < MO_FISHER_MIN_RANGE { MO_FISHER_MIN_RANGE } else { spread[i] }
+        let position = (median[i] - lowest[i]) / range - 0.5
+        v = MO_FISHER_INPUT_WEIGHT * position + MO_FISHER_MEMORY_WEIGHT * v
+        if v < -MO_FISHER_LIMIT { v = -MO_FISHER_CLAMP }
+        if v > MO_FISHER_LIMIT { v = MO_FISHER_CLAMP }
+        line[i] = 0.5 * (std.f64.ln((1.0 + v) / (1.0 - v)) + line[i - 1])
+    }
+    let delayed = missing(n)
+    for i in signal..n { delayed[i] = line[i - signal] }
+    mo_write_pair(mut w, "fisher", line, "signal", delayed)
+}
+
+/// trix is the percent change of a triple EMA, with a simple average as its signal. The
+/// longer of `length` and `signal` is always the EMA length.
+priv fn trix(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let requested = param_u64(params, ["length"], 30)
+    let smoothing = param_u64(params, ["signal"], 9)
+    let length = std.num.max(requested, smoothing)
+    let signal = std.num.min(requested, smoothing)
+    let n = b.len()
+    if length > n || 3 * length - 1 > n {
+        mo_write_empty(mut w, ["trix", "signal"])
+        return
+    }
+    let triple = mo_ema(mo_ema(mo_ema(b.close, length), length), length)
+    let line = missing(n)
+    for i in 1..n { line[i] = MO_PERCENT * (triple[i] / triple[i - 1] - 1.0) }
+    let smoothed = mo_rolling_mean(line, signal)
+    mo_write_pair(mut w, "trix", line, "signal", smoothed)
+}
+
+/// mo_double_ema smooths `x` with an EMA of `slow`, then one of `fast`.
+priv fn mo_double_ema(x: [f64], slow: u64, fast: u64) -> Vec<f64> {
+    mo_ema(mo_ema(x, slow), fast)
+}
+
+/// tsi is the double-smoothed price change over the double-smoothed absolute change.
+priv fn tsi(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let fast = param_u64(params, ["fast"], 13)
+    let slow = param_u64(params, ["slow"], 25)
+    let signal = param_u64(params, ["signal"], 13)
+    let n = b.len()
+    if slow >= n || signal >= n || slow + signal >= n {
+        mo_write_empty(mut w, ["tsi", "signal"])
+        return
+    }
+    let change = missing(n)
+    let size = missing(n)
+    for i in 1..n {
+        change[i] = b.close[i] - b.close[i - 1]
+        size[i] = std.f64.abs(change[i])
+    }
+    let top = mo_double_ema(change, slow, fast)
+    let bottom = mo_double_ema(size, slow, fast)
+    let line = missing(n)
+    let has_value = false
+    for i in 0..n {
+        line[i] = MO_PERCENT * top[i] / bottom[i]
+        if !is_na(line[i]) { has_value = true }
+    }
+    if !has_value {
+        mo_write_empty(mut w, ["tsi", "signal"])
+        return
+    }
+    let smoothed = mo_ema(line, signal)
+    mo_write_pair(mut w, "tsi", line, "signal", smoothed)
+}

@@ -1,0 +1,78 @@
+namespace wicks
+
+priv const EV_MICRO: f64 = 1_000_000.0
+// 2^52: from here on a double has no fraction bits left.
+priv const EV_INTEGRAL_FROM: f64 = 4_503_599_627_370_496.0
+
+priv const EV_SECONDS_PER_MINUTE: i64 = 60
+priv const EV_SECONDS_PER_HOUR: i64 = 3_600
+priv const EV_SECONDS_PER_DAY: i64 = 86_400
+priv const EV_DAYS_PER_WEEK: i64 = 7
+// 1970-01-01 was a Thursday, three days after the Monday that starts its week.
+priv const EV_EPOCH_WEEKDAY: i64 = 3
+priv const EV_MONTHS_PER_YEAR: i64 = 12
+
+/// ev_round6 is Python's `round(x, 6)`: the exact binary value of `x` rounded to six decimals,
+/// ties to even. `x * 1e6` is split into the rounded product and its error so that the tie test
+/// sees the exact value.
+priv fn ev_round6(x: f64) -> f64 {
+    let product = x * EV_MICRO
+    if !(std.f64.abs(product) < EV_INTEGRAL_FROM) { return x }
+    let error = std.f64.fma(x, EV_MICRO, -product)
+    let whole = std.f64.floor(product)
+    let above_half = product - whole - 0.5
+    let side = if above_half != 0.0 { above_half } else { error }
+    let odd = std.f64.floor(whole / 2.0) * 2.0 != whole
+    if side > 0.0 || (side == 0.0 && odd) { whole += 1.0 }
+    whole / EV_MICRO
+}
+
+/// ev_field writes `name` with `x` rounded to six decimals, and nothing at all when `x` is
+/// missing or infinite, as wickworks drops such fields from an event.
+priv fn ev_field(mut w: JsonWriter, name: str, x: f64) {
+    if !std.f64.is_finite(x) { return }
+    w.key(name)
+    w.number(ev_round6(x))
+}
+
+/// ev_begin_event opens one event object with the bar's position and time.
+priv fn ev_begin_event(mut w: JsonWriter, b: Bars, i: u64) {
+    w.begin_object()
+    w.key("idx")
+    w.integer(i.to_i64())
+    w.key("time")
+    w.integer(b.time[i])
+}
+
+/// ev_month_number counts months from year 0 for a day counted from 1970-01-01 (day >= 0), in
+/// the proleptic Gregorian calendar.
+priv fn ev_month_number(day: i64) -> i64 {
+    // Shift the origin to 0000-03-01, so the leap day ends each 400-year era.
+    let z = day + 719_468
+    let era = z / 146_097
+    let day_of_era = z - era * 146_097
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let march_month = (5 * day_of_year + 2) / 153
+    let month = if march_month < 10 { march_month + 3 } else { march_month - 9 }
+    let year = year_of_era + era * 400 + (if month <= 2 { 1 } else { 0 })
+    year * EV_MONTHS_PER_YEAR + month - 1
+}
+
+test "round6 rounds the exact binary value" {
+    assert ev_round6(1.0000005) == 1.000_001
+    assert ev_round6(2.6750005) == 2.675
+    // Exact ties go to even.
+    assert ev_round6(0.000_000_5 * 1.0) == 0.0
+    assert ev_round6(-1.23456749) == -1.234567
+    assert ev_round6(73645.09) == 73645.09
+}
+
+test "month numbers change on the first of the month" {
+    assert ev_month_number(0) == 1970 * 12
+    assert ev_month_number(30) == 1970 * 12
+    assert ev_month_number(31) == 1970 * 12 + 1
+    // 2000-02-29 and 2000-03-01.
+    assert ev_month_number(11_016) == 2000 * 12 + 1
+    assert ev_month_number(11_017) == 2000 * 12 + 2
+}

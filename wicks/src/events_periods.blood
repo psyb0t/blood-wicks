@@ -1,0 +1,78 @@
+namespace wicks
+
+priv const EV_DEFAULT_TIME_FRAME: str = "1D"
+
+/// EvPeriod is what a `timeFrame` groups bars by. pandas gives a multiplied frequency (15min,
+/// 30min, 4h) the ordinal of its base unit, so those group by the minute or the hour.
+@derive(Copy, Eq)
+priv enum EvPeriod { Minute, Hour, Day, Week, Month }
+
+priv fn ev_period(time_frame: str) -> EvPeriod {
+    match time_frame {
+        "15m" | "15min" | "30m" | "30min" => EvPeriod.Minute,
+        "1H" | "1h" | "4H" | "4h" => EvPeriod.Hour,
+        "1W" | "1w" => EvPeriod.Week,
+        "1M" | "1ME" => EvPeriod.Month,
+        _ => EvPeriod.Day,
+    }
+}
+
+/// ev_period_key numbers the period holding `time`. Weeks run Monday to Sunday.
+priv fn ev_period_key(period: EvPeriod, time: i64) -> i64 {
+    match period {
+        .Minute => time / EV_SECONDS_PER_MINUTE,
+        .Hour => time / EV_SECONDS_PER_HOUR,
+        .Day => time / EV_SECONDS_PER_DAY,
+        .Week => (time / EV_SECONDS_PER_DAY + EV_EPOCH_WEEKDAY) / EV_DAYS_PER_WEEK,
+        .Month => ev_month_number(time / EV_SECONDS_PER_DAY),
+    }
+}
+
+/// previousHighLow writes, for every bar after the first period, the high and low of the
+/// previous period that has bars, and whether this period has passed them yet.
+priv fn previousHighLow(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let period = ev_period(param_str(params, ["timeFrame", "time_frame"], EV_DEFAULT_TIME_FRAME))
+    let key: i64 = -1
+    let high = NA
+    let low = NA
+    let previous_high = NA
+    let previous_low = NA
+    let broken_high = false
+    let broken_low = false
+    w.begin_array()
+    for i in 0..b.len() {
+        let next = ev_period_key(period, b.time[i])
+        if next != key {
+            key = next
+            previous_high = high
+            previous_low = low
+            high = b.high[i]
+            low = b.low[i]
+            broken_high = false
+            broken_low = false
+        }
+        high = std.f64.max(high, b.high[i])
+        low = std.f64.min(low, b.low[i])
+        if is_na(previous_high) { continue }
+        broken_high = broken_high || b.high[i] > previous_high
+        broken_low = broken_low || b.low[i] < previous_low
+        ev_begin_event(mut w, b, i)
+        ev_field(mut w, "PreviousHigh", previous_high)
+        ev_field(mut w, "PreviousLow", previous_low)
+        ev_field(mut w, "BrokenHigh", if broken_high { 1.0 } else { 0.0 })
+        ev_field(mut w, "BrokenLow", if broken_low { 1.0 } else { 0.0 })
+        w.end_object()
+    }
+    w.end_array()
+}
+
+test "weeks end on Sunday" {
+    // Day 3 is Sunday 1970-01-04 and day 4 is Monday.
+    assert ev_period_key(EvPeriod.Week, 3 * 86_400) == ev_period_key(EvPeriod.Week, 0)
+    assert ev_period_key(EvPeriod.Week, 4 * 86_400) == ev_period_key(EvPeriod.Week, 0) + 1
+}
+
+test "multiplied frequencies group by their base unit" {
+    assert ev_period_key(ev_period("4h"), 3_600) == ev_period_key(ev_period("4h"), 0) + 1
+    assert ev_period_key(ev_period("15m"), 60) == ev_period_key(ev_period("15m"), 0) + 1
+}

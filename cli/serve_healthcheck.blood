@@ -1,0 +1,9 @@
+namespace wicks_cli
+
+/// healthcheck asks the server on 127.0.0.1:$PORT for /health. It prints nothing and returns 0
+/// on HTTP 200; otherwise it writes one line to stderr and returns 1.
+pub fn healthcheck(args: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = args
+    aichteeteapee.serbewr.healthcheck(serve_port(), PATH_HEALTH)
+}

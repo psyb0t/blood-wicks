@@ -1,0 +1,305 @@
+namespace wicks
+
+/// AN_SLOPE_LOOKBACK is how many bars back a moving average's slope is measured from.
+pub const AN_SLOPE_LOOKBACK: u64 = 10
+
+/// AnColumns holds the last-bar values of the indicator columns wickworks' `add_all` builds,
+/// unrounded. The `*_prev` values are from AN_SLOPE_LOOKBACK bars before the last one. A value
+/// is NA when the column is missing.
+pub struct AnColumns {
+    pub ema21: f64
+    pub ema21_prev: f64
+    pub sma50: f64
+    pub sma50_prev: f64
+    pub sma100: f64
+    pub sma100_prev: f64
+    pub sma200: f64
+    pub sma200_prev: f64
+    pub vwap: f64
+    pub vwap_prev: f64
+    pub atr: f64
+    pub rsi: f64
+    pub mfi: f64
+    pub macd: f64
+    pub macd_signal: f64
+    pub macd_hist: f64
+    pub adx: f64
+    pub stoch_k: f64
+    pub stoch_d: f64
+    pub donchian_upper: f64
+    pub donchian_lower: f64
+    pub donchian_mid: f64
+    pub vol_ratio: f64
+    pub obv: f64
+}
+
+priv const AN_EMA_LENGTH: u64 = 21
+priv const AN_ATR_LENGTH: u64 = 14
+priv const AN_RSI_LENGTH: u64 = 14
+priv const AN_MFI_LENGTH: u64 = 14
+priv const AN_ADX_LENGTH: u64 = 14
+priv const AN_MACD_FAST: u64 = 12
+priv const AN_MACD_SLOW: u64 = 26
+priv const AN_MACD_SIGNAL: u64 = 9
+priv const AN_STOCH_K: u64 = 14
+priv const AN_STOCH_SMOOTH: u64 = 3
+priv const AN_STOCH_D: u64 = 3
+priv const AN_DONCHIAN_LENGTH: u64 = 20
+priv const AN_DEFAULT_VOLUME_LENGTH: u64 = 20
+
+/// an_columns computes the indicator columns the analysis pass reads.
+pub fn an_columns(b: Bars) -> AnColumns {
+    let n = b.len()
+    let c = AnColumns {
+        ema21: NA, ema21_prev: NA, sma50: NA, sma50_prev: NA, sma100: NA, sma100_prev: NA,
+        sma200: NA, sma200_prev: NA, vwap: NA, vwap_prev: NA, atr: NA, rsi: NA, mfi: NA,
+        macd: NA, macd_signal: NA, macd_hist: NA, adx: NA, stoch_k: NA, stoch_d: NA,
+        donchian_upper: NA, donchian_lower: NA, donchian_mid: NA, vol_ratio: NA, obv: NA,
+    }
+    if n == 0 { return c }
+    let last = n - 1
+    let ema = an_ema(b.close, AN_EMA_LENGTH)
+    c.ema21 = ema[last]
+    c.sma50 = an_sma_at(b.close, last, 50)
+    c.sma100 = an_sma_at(b.close, last, 100)
+    c.sma200 = an_sma_at(b.close, last, 200)
+    let vwap = an_vwap(b, "D", 0)
+    c.vwap = vwap[last]
+    if n > AN_SLOPE_LOOKBACK {
+        let prev = last - AN_SLOPE_LOOKBACK
+        c.ema21_prev = ema[prev]
+        c.sma50_prev = an_sma_at(b.close, prev, 50)
+        c.sma100_prev = an_sma_at(b.close, prev, 100)
+        c.sma200_prev = an_sma_at(b.close, prev, 200)
+        c.vwap_prev = vwap[prev]
+    }
+    if n > AN_ATR_LENGTH {
+        let atr = an_atr(b, AN_ATR_LENGTH, false)
+        c.atr = atr[last]
+    }
+    if n > AN_RSI_LENGTH { c.rsi = an_rsi_last(b.close) }
+    if n > AN_MFI_LENGTH { c.mfi = an_mfi_last(b) }
+    if n >= AN_MACD_SLOW + AN_MACD_SIGNAL - 1 { an_macd_last(b.close, mut c) }
+    if n > AN_ADX_LENGTH { c.adx = an_adx_last(b) }
+    if n >= AN_STOCH_K + AN_STOCH_D + AN_STOCH_SMOOTH { an_stoch_last(b, mut c) }
+    if n >= AN_DONCHIAN_LENGTH {
+        c.donchian_lower = an_lowest(b.low, n - AN_DONCHIAN_LENGTH, n)
+        c.donchian_upper = an_highest(b.high, n - AN_DONCHIAN_LENGTH, n)
+        c.donchian_mid = 0.5 * (c.donchian_lower + c.donchian_upper)
+    }
+    let volume_length = an_volume_length(b.time)
+    if n >= volume_length {
+        c.vol_ratio = b.volume[last] / an_window_mean(b.volume, last, volume_length)
+    }
+    c.obv = an_obv_last(b)
+    c
+}
+
+priv fn an_sma_at(x: [f64], end: u64, length: u64) -> f64 {
+    if end + 1 < length { return NA }
+    an_window_mean(x, end, length)
+}
+
+/// an_volume_length picks the volume average's length from the median bar spacing, about two
+/// weeks of bars, as wickworks' volume_analysis does.
+priv fn an_volume_length(time: [i64]) -> u64 {
+    let n = time.len()
+    if n < 2 { return AN_DEFAULT_VOLUME_LENGTH }
+    let gaps = Vec.with_capacity<i64>(n)
+    for i in 1..n { gaps.push(time[i] - time[i - 1]) }
+    gaps.sort()
+    let m = gaps.len()
+    let median = if m % 2 == 1 { gaps[m / 2] } else { (gaps[m / 2 - 1] + gaps[m / 2]) / 2 }
+    let seconds: [i64; 8] = [60, 300, 900, 1800, 3600, 14400, 86400, 604800]
+    let lengths: [u64; 8] = [200, 100, 60, 50, 50, 50, 200, 52]
+    let best: u64 = 0
+    let best_distance: i64 = std.i64.MAX
+    for i in 0..8 {
+        let distance = if median > seconds[i] { median - seconds[i] } else { seconds[i] - median }
+        if distance < best_distance {
+            best = i
+            best_distance = distance
+        }
+    }
+    lengths[best]
+}
+
+/// an_true_range is pandas-ta's `true_range`. Its `non_zero_range` adds machine epsilon to every
+/// high - low as soon as one bar's range is zero. With `prenan` bar 0 is missing.
+priv fn an_true_range(b: Bars, prenan: bool) -> Vec<f64> {
+    let n = b.len()
+    let bump = 0.0
+    for i in 0..n {
+        if b.high[i] - b.low[i] == 0.0 {
+            bump = std.f64.EPSILON
+            break
+        }
+    }
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let range = std.f64.abs(b.high[i] - b.low[i] + bump)
+        if i == 0 {
+            out.push(if prenan { NA } else { range })
+            continue
+        }
+        let pc = b.close[i - 1]
+        let gap = std.f64.max(std.f64.abs(b.high[i] - pc), std.f64.abs(pc - b.low[i]))
+        out.push(std.f64.max(range, gap))
+    }
+    out
+}
+
+priv fn an_atr(b: Bars, length: u64, prenan: bool) -> Vec<f64> {
+    let tr = an_true_range(b, prenan)
+    let seeded = an_presma(tr, length)
+    an_rma(seeded, length)
+}
+
+priv fn an_rsi_last(close: [f64]) -> f64 {
+    let n = close.len()
+    let gains = missing(n)
+    let losses = missing(n)
+    for i in 1..n {
+        let d = close[i] - close[i - 1]
+        gains[i] = if d < 0.0 { 0.0 } else { d }
+        losses[i] = if d > 0.0 { 0.0 } else { d }
+    }
+    let up = an_rma(gains, AN_RSI_LENGTH)
+    let down = an_rma(losses, AN_RSI_LENGTH)
+    100.0 * up[n - 1] / (up[n - 1] + std.f64.abs(down[n - 1]))
+}
+
+priv fn an_mfi_last(b: Bars) -> f64 {
+    let n = b.len()
+    let gain = 0.0
+    let loss = 0.0
+    let previous = (b.high[n - AN_MFI_LENGTH - 1] + b.low[n - AN_MFI_LENGTH - 1] + b.close[n - AN_MFI_LENGTH - 1]) / 3.0
+    for i in n - AN_MFI_LENGTH..n {
+        let tp = (b.high[i] + b.low[i] + b.close[i]) / 3.0
+        let flow = tp * b.volume[i] * (if tp > previous { 1.0 } else { -1.0 })
+        gain += std.f64.max(flow, 0.0)
+        loss += std.f64.max(-flow, 0.0)
+        previous = tp
+    }
+    100.0 * gain / (gain + loss + std.f64.EPSILON)
+}
+
+priv fn an_macd_last(close: [f64], mut c: AnColumns) {
+    let n = close.len()
+    let fast = an_ema(close, AN_MACD_FAST)
+    let slow = an_ema(close, AN_MACD_SLOW)
+    let line = Vec.with_capacity<f64>(n)
+    for i in AN_MACD_SLOW - 1..n { line.push(fast[i] - slow[i]) }
+    let signal = an_ema(line, AN_MACD_SIGNAL)
+    let tail = line.len() - 1
+    c.macd = line[tail]
+    c.macd_signal = signal[tail]
+    c.macd_hist = line[tail] - signal[tail]
+}
+
+priv fn an_adx_last(b: Bars) -> f64 {
+    let n = b.len()
+    let atr = an_atr(b, AN_ADX_LENGTH, true)
+    let plus = missing(n)
+    let minus = missing(n)
+    for i in 1..n {
+        let up = b.high[i] - b.high[i - 1]
+        let down = b.low[i - 1] - b.low[i]
+        let p = if up > down && up > 0.0 { up } else { 0.0 }
+        let m = if down > up && down > 0.0 { down } else { 0.0 }
+        plus[i] = if std.f64.abs(p) < std.f64.EPSILON { 0.0 } else { p }
+        minus[i] = if std.f64.abs(m) < std.f64.EPSILON { 0.0 } else { m }
+    }
+    let plus_average = an_rma(plus, AN_ADX_LENGTH)
+    let minus_average = an_rma(minus, AN_ADX_LENGTH)
+    let dx = missing(n)
+    for i in 0..n {
+        let k = 100.0 / atr[i]
+        let dmp = k * plus_average[i]
+        let dmn = k * minus_average[i]
+        dx[i] = 100.0 * std.f64.abs(dmp - dmn) / (dmp + dmn)
+    }
+    let adx = an_rma(dx, AN_ADX_LENGTH)
+    adx[n - 1]
+}
+
+priv fn an_stoch_last(b: Bars, mut c: AnColumns) {
+    let n = b.len()
+    let highest = missing(n)
+    let lowest = missing(n)
+    let bump = 0.0
+    for i in AN_STOCH_K - 1..n {
+        highest[i] = an_highest(b.high, i + 1 - AN_STOCH_K, i + 1)
+        lowest[i] = an_lowest(b.low, i + 1 - AN_STOCH_K, i + 1)
+        if highest[i] - lowest[i] == 0.0 { bump = std.f64.EPSILON }
+    }
+    let raw = missing(n)
+    for i in AN_STOCH_K - 1..n {
+        raw[i] = 100.0 * (b.close[i] - lowest[i]) / (highest[i] - lowest[i] + bump)
+    }
+    let smoothed = missing(n)
+    for i in n - AN_STOCH_D..n { smoothed[i] = an_window_mean(raw, i, AN_STOCH_SMOOTH) }
+    c.stoch_k = smoothed[n - 1]
+    c.stoch_d = an_window_mean(smoothed, n - 1, AN_STOCH_D)
+}
+
+/// an_obv_last is pandas-ta's `obv` on the last bar: bar 0 has no sign and is left out.
+priv fn an_obv_last(b: Bars) -> f64 {
+    let n = b.len()
+    if n < 2 { return NA }
+    let total = 0.0
+    for i in 1..n {
+        let d = b.close[i] - b.close[i - 1]
+        let sign = if d > 0.0 { 1.0 } else if d < 0.0 { -1.0 } else { 0.0 }
+        total += sign * b.volume[i]
+    }
+    total
+}
+
+priv fn an_floor_div(a: i64, d: i64) -> i64 {
+    let q = a / d
+    if a % d < 0 { q - 1 } else { q }
+}
+
+/// an_period numbers the anchor period of a unix time: its UTC day, its Monday-to-Sunday week,
+/// or its calendar month.
+priv fn an_period(time: i64, anchor: str) -> i64 {
+    let day = an_floor_div(time, 86400)
+    if anchor == "W" { return an_floor_div(day + 3, 7) }
+    if anchor != "M" { return day }
+    let date = std.time.civil_from_days(day)
+    date.year.to_i64() * 12 + date.month.to_i64()
+}
+
+/// an_vwap is pandas-ta's `vwap(anchor=anchor)` over times shifted by `offset` seconds. The sums
+/// restart with each period and are compensated (Kahan), as pandas' grouped cumsum is.
+pub fn an_vwap(b: Bars, anchor: str, offset: i64) -> Vec<f64> {
+    let n = b.len()
+    let out = Vec.with_capacity<f64>(n)
+    let period: i64 = 0
+    let value: f64 = 0.0
+    let value_lost: f64 = 0.0
+    let volume: f64 = 0.0
+    let volume_lost: f64 = 0.0
+    for i in 0..n {
+        let current = an_period(b.time[i] + offset, anchor)
+        if i == 0 || current != period {
+            period = current
+            value = 0.0
+            value_lost = 0.0
+            volume = 0.0
+            volume_lost = 0.0
+        }
+        let typical = (b.high[i] + b.low[i] + b.close[i]) / 3.0
+        let y = typical * b.volume[i] - value_lost
+        let t = value + y
+        value_lost = t - value - y
+        value = t
+        let v = b.volume[i] - volume_lost
+        let u = volume + v
+        volume_lost = u - volume - v
+        volume = u
+        out.push(value / volume)
+    }
+    out
+}

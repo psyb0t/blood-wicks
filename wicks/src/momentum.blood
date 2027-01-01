@@ -1,0 +1,202 @@
+namespace wicks
+
+priv const SER_PERCENT: f64 = 100.0
+/// pandas-ta's Ultimate Oscillator weights for the fast, medium and slow averages.
+priv const SER_UO_FAST_WEIGHT: f64 = 4.0
+priv const SER_UO_MEDIUM_WEIGHT: f64 = 2.0
+priv const SER_UO_SLOW_WEIGHT: f64 = 1.0
+
+/// rsi is pandas-ta's `rsi`: `rma` of the gains and of the losses, both running from the first
+/// change, so the first value is on bar 1. All values are missing with `length` bars or fewer,
+/// and a bar with no movement behind it has no value.
+pub fn rsi(close: [f64], length: u64) -> Vec<f64> {
+    let n = close.len()
+    if length == 0 || n <= length { return missing(n) }
+    let gains = missing(n)
+    let losses = missing(n)
+    for i in 1..n {
+        let change = close[i] - close[i - 1]
+        gains[i] = if change < 0.0 { 0.0 } else { change }
+        losses[i] = if change > 0.0 { 0.0 } else { change }
+    }
+    let gain = ser_rma(gains, length)
+    let loss = ser_rma(losses, length)
+    let out = missing(n)
+    for i in 0..n {
+        out[i] = SER_PERCENT * gain[i] / (gain[i] + std.f64.abs(loss[i]))
+    }
+    out
+}
+
+/// SerMacd is the three lines of `macd`.
+pub struct SerMacd {
+    pub line: Vec<f64>,
+    pub signal: Vec<f64>,
+    pub hist: Vec<f64>,
+}
+
+/// macd is pandas-ta's `macd`: the fast EMA less the slow one, its EMA from its first value
+/// as the signal line, and their difference. Swaps `fast` and `slow` when given reversed.
+pub fn macd(close: [f64], fast: u64, slow: u64, signal: u64) -> SerMacd {
+    let n = close.len()
+    let short = std.num.min(fast, slow)
+    let long = std.num.max(fast, slow)
+    let line = missing(n)
+    let signal_line = missing(n)
+    let hist = missing(n)
+    if short == 0 || signal == 0 || n < long || n - long + 1 < signal {
+        return SerMacd { line, signal: signal_line, hist }
+    }
+    let fast_ema = ser_ema(close, short)
+    let slow_ema = ser_ema(close, long)
+    for i in 0..n { line[i] = fast_ema[i] - slow_ema[i] }
+    let first = long - 1
+    let smoothed = ser_ema(line[first..n], signal)
+    for i in first..n {
+        signal_line[i] = smoothed[i - first]
+        hist[i] = line[i] - signal_line[i]
+    }
+    SerMacd { line, signal: signal_line, hist }
+}
+
+/// SerStoch is the %K and %D lines of `stoch`.
+pub struct SerStoch {
+    pub k: Vec<f64>,
+    pub d: Vec<f64>,
+}
+
+/// stoch is pandas-ta's `stoch`: the close's place in the `k` bar range, smoothed over
+/// `smooth_k` bars into %K, and the `d` bar average of that as %D.
+pub fn stoch(b: Bars, k: u64, d: u64, smooth_k: u64) -> SerStoch {
+    let n = b.len()
+    let lowest = ser_rolling_min(b.low, k)
+    let highest = ser_rolling_max(b.high, k)
+    let range = ser_non_zero_range(highest, lowest)
+    let raw = missing(n)
+    for i in 0..n { raw[i] = SER_PERCENT * (b.close[i] - lowest[i]) / range[i] }
+    let percent_k = if smooth_k == 1 { move raw } else { ser_convolve_mean(raw, smooth_k) }
+    let percent_d = ser_convolve_mean(percent_k, d)
+    SerStoch { k: percent_k, d: percent_d }
+}
+
+/// willr is pandas-ta's Williams %R over `length` bars.
+pub fn willr(b: Bars, length: u64) -> Vec<f64> {
+    let n = b.len()
+    let lowest = ser_rolling_min(b.low, length)
+    let highest = ser_rolling_max(b.high, length)
+    let out = missing(n)
+    for i in 0..n {
+        out[i] = SER_PERCENT * ((b.close[i] - lowest[i]) / (highest[i] - lowest[i]) - 1.0)
+    }
+    out
+}
+
+/// cci is wickworks' own Commodity Channel Index: (typical - sma) / (c * mad), with the mean
+/// absolute deviation of each window taken around that window's mean.
+pub fn cci(b: Bars, length: u64, c: f64) -> Vec<f64> {
+    let n = b.len()
+    let out = missing(n)
+    if length == 0 || n < length { return out }
+    let typical = typical_price(b)
+    let mean = ser_rolling_mean(typical, length)
+    let deviation: Vec<f64> = Vec.filled(length, 0.0)
+    let size = length.to_f64()
+    for i in length - 1..n {
+        let start = i + 1 - length
+        let center = ser_pairwise_sum(typical[start..i + 1]) / size
+        for j in 0..length { deviation[j] = std.f64.abs(typical[start + j] - center) }
+        let mad = ser_pairwise_sum(deviation) / size
+        out[i] = (typical[i] - mean[i]) / (c * mad)
+    }
+    out
+}
+
+/// roc is pandas-ta's rate of change: the percent move over `length` bars.
+pub fn roc(close: [f64], length: u64) -> Vec<f64> {
+    let n = close.len()
+    let out = missing(n)
+    for i in length..n {
+        out[i] = SER_PERCENT * (close[i] - close[i - length]) / close[i - length]
+    }
+    out
+}
+
+/// mom is pandas-ta's momentum: the price move over `length` bars.
+pub fn mom(close: [f64], length: u64) -> Vec<f64> {
+    let n = close.len()
+    let out = missing(n)
+    for i in length..n { out[i] = close[i] - close[i - length] }
+    out
+}
+
+/// uo is pandas-ta's Ultimate Oscillator: buying pressure over true range, summed over three
+/// windows and weighted 4, 2 and 1.
+pub fn uo(b: Bars, fast: u64, medium: u64, slow: u64) -> Vec<f64> {
+    let n = b.len()
+    let pressure = Vec.with_capacity<f64>(n)
+    let range = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let top = b.high[i]
+        let bottom = b.low[i]
+        if i > 0 {
+            top = std.f64.max(top, b.close[i - 1])
+            bottom = std.f64.min(bottom, b.close[i - 1])
+        }
+        pressure.push(b.close[i] - bottom)
+        range.push(top - bottom)
+    }
+    let fast_pressure = ser_rolling_sum(pressure, fast)
+    let fast_range = ser_rolling_sum(range, fast)
+    let medium_pressure = ser_rolling_sum(pressure, medium)
+    let medium_range = ser_rolling_sum(range, medium)
+    let slow_pressure = ser_rolling_sum(pressure, slow)
+    let slow_range = ser_rolling_sum(range, slow)
+    let total_weight = SER_UO_FAST_WEIGHT + SER_UO_MEDIUM_WEIGHT + SER_UO_SLOW_WEIGHT
+    let out = missing(n)
+    for i in 0..n {
+        let weighted = SER_UO_FAST_WEIGHT * (fast_pressure[i] / fast_range[i])
+            + SER_UO_MEDIUM_WEIGHT * (medium_pressure[i] / medium_range[i])
+            + SER_UO_SLOW_WEIGHT * (slow_pressure[i] / slow_range[i])
+        out[i] = SER_PERCENT * weighted / total_weight
+    }
+    out
+}
+
+/// mfi is pandas-ta's Money Flow Index: money flow on a rising typical price against money
+/// flow on a flat or falling one, over `length` bars. The first value is on bar `length`.
+pub fn mfi(b: Bars, length: u64) -> Vec<f64> {
+    let n = b.len()
+    let out = missing(n)
+    if length == 0 || n <= length { return out }
+    let typical = typical_price(b)
+    let positive: Vec<f64> = Vec.filled(n, 0.0)
+    let negative: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 1..n {
+        let flow = typical[i] * b.volume[i]
+        if typical[i] > typical[i - 1] { positive[i] = flow } else { negative[i] = flow }
+    }
+    let gain = ser_window_sum(positive, length, 1.0)
+    let loss = ser_window_sum(negative, length, 1.0)
+    for i in length..n {
+        out[i] = SER_PERCENT * gain[i] / (gain[i] + loss[i] + std.f64.EPSILON)
+    }
+    out
+}
+
+test "rsi starts on the first change" {
+    let close: Vec<f64> = [1.0, 2.0, 1.0]
+    let r = rsi(close, 2)
+    assert is_na(r[0]) && r[1] == 100.0 && r[2] == 50.0
+}
+
+test "a flat series has no rsi" {
+    let close: Vec<f64> = [1.0, 1.0, 1.0]
+    let r = rsi(close, 2)
+    assert is_na(r[1]) && is_na(r[2])
+}
+
+test "mom and roc compare with the bar length back" {
+    let close: Vec<f64> = [4.0, 5.0, 6.0]
+    assert mom(close, 2)[2] == 2.0
+    assert roc(close, 2)[2] == 50.0
+}

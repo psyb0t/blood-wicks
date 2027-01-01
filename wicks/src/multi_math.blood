@@ -1,0 +1,389 @@
+namespace wicks
+
+// The averages and rolling windows of the multi-output indicators, computed in the same
+// operation order as pandas 3.0, numpy and numba, so the results match bit for bit. Noisy
+// flat stretches and values near zero depend on that order.
+
+priv const MO_PAIRWISE_BLOCK: u64 = 128
+priv const MO_PAIRWISE_LANES: u64 = 8
+priv const MO_DOT_BLOCK: u64 = 16
+priv const MO_DOT_WIDE_BLOCK: u64 = 32
+
+/// mo_pairwise_sum adds `x` as numpy's `sum` does.
+priv fn mo_pairwise_sum(x: [f64]) -> f64 {
+    let n = x.len()
+    if n < MO_PAIRWISE_LANES {
+        let total = 0.0
+        for i in 0..n { total += x[i] }
+        return total
+    }
+    if n > MO_PAIRWISE_BLOCK {
+        let half = n / 2
+        half -= half % MO_PAIRWISE_LANES
+        return mo_pairwise_sum(x[0..half]) + mo_pairwise_sum(x[half..n])
+    }
+    let r: [f64; 8] = [x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]]
+    let i = MO_PAIRWISE_LANES
+    while i < n - n % MO_PAIRWISE_LANES {
+        for j in 0..MO_PAIRWISE_LANES { r[j] += x[i + j] }
+        i += MO_PAIRWISE_LANES
+    }
+    let total = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]))
+    while i < n {
+        total += x[i]
+        i += 1
+    }
+    total
+}
+
+/// mo_presma is pandas-ta's `presma` seed: the mean of the present values among the first
+/// `length` goes on bar `length - 1` and the bars before it become missing. `length` must not
+/// exceed `x.len()`.
+priv fn mo_presma(x: [f64], length: u64) -> Vec<f64> {
+    let seeded = x.to_vec()
+    let head = x[0..length].to_vec()
+    let count: u64 = 0
+    for i in 0..length {
+        if is_na(head[i]) { head[i] = 0.0 } else { count += 1 }
+        seeded[i] = NA
+    }
+    if count > 0 { seeded[length - 1] = mo_pairwise_sum(head) / count.to_f64() }
+    seeded
+}
+
+/// mo_ewm is pandas `ewm(com, adjust=False).mean()` with `ignore_na=False`. An input equal to
+/// the running average leaves it untouched, as pandas does for constant stretches.
+priv fn mo_ewm(x: [f64], com: f64) -> Vec<f64> {
+    let n = x.len()
+    let out = missing(n)
+    let alpha = 1.0 / (1.0 + com)
+    let decay = 1.0 - alpha
+    let average: f64 = NA
+    let old_weight: f64 = 1.0
+    for i in 0..n {
+        let v = x[i]
+        if is_na(average) {
+            average = v
+        } else {
+            old_weight *= decay
+            if !is_na(v) {
+                if average != v {
+                    average = old_weight * average + alpha * v
+                    average /= old_weight + alpha
+                }
+                old_weight = 1.0
+            }
+        }
+        out[i] = average
+    }
+    out
+}
+
+/// mo_ema is pandas-ta's `ema(length)`. An input shorter than `length` is all missing.
+priv fn mo_ema(x: [f64], length: u64) -> Vec<f64> {
+    if length > x.len() { return missing(x.len()) }
+    let span = length.to_f64()
+    mo_ewm(mo_presma(x, length), (span - 1.0) / 2.0)
+}
+
+/// mo_rma is pandas-ta's `rma(length)`: Wilder's weight 1 / length with no seed of its own.
+priv fn mo_rma(x: [f64], length: u64) -> Vec<f64> {
+    let alpha = 1.0 / length.to_f64()
+    mo_ewm(x, (1.0 - alpha) / alpha)
+}
+
+/// mo_non_zero_diff is pandas-ta's `non_zero_range`: x - y, with machine epsilon added to
+/// EVERY value when any one difference is zero.
+priv fn mo_non_zero_diff(x: [f64], y: [f64]) -> Vec<f64> {
+    let n = x.len()
+    let out = Vec.with_capacity<f64>(n)
+    let has_zero = false
+    for i in 0..n {
+        let d = x[i] - y[i]
+        if d == 0.0 { has_zero = true }
+        out.push(d)
+    }
+    if !has_zero { return out }
+    for i in 0..n { out[i] += std.f64.EPSILON }
+    out
+}
+
+/// mo_true_range is pandas-ta's `true_range`.
+priv fn mo_true_range(b: Bars) -> Vec<f64> {
+    let out = mo_non_zero_diff(b.high, b.low)
+    for i in 0..b.len() {
+        let range = std.f64.abs(out[i])
+        if i == 0 {
+            out[i] = range
+            continue
+        }
+        let previous = b.close[i - 1]
+        out[i] = std.f64.max(
+            range,
+            std.f64.max(std.f64.abs(b.high[i] - previous), std.f64.abs(previous - b.low[i])),
+        )
+    }
+    out
+}
+
+/// mo_atr is pandas-ta's `atr(length)`. It is all missing without `length + 1` bars.
+priv fn mo_atr(b: Bars, length: u64) -> Vec<f64> {
+    if length >= b.len() { return missing(b.len()) }
+    mo_rma(mo_presma(mo_true_range(b), length), length)
+}
+
+/// mo_rolling_extreme_index gives, for every bar, the index of the largest (or smallest) value
+/// among the last `length` bars, the latest one on a tie. The window is shorter on the first
+/// `length - 1` bars. Missing values are skipped; a window without any value gives `x.len()`.
+priv fn mo_rolling_extreme_index(x: [f64], length: u64, want_max: bool) -> Vec<u64> {
+    let n = x.len()
+    let out = Vec.with_capacity<u64>(n)
+    let queue = Vec.with_capacity<u64>(n)
+    let head: u64 = 0
+    for i in 0..n {
+        let v = x[i]
+        if !is_na(v) {
+            while queue.len() > head {
+                let back = x[queue[queue.len() - 1]]
+                let beaten = if want_max { back <= v } else { back >= v }
+                if !beaten { break }
+                queue.truncate(queue.len() - 1)
+            }
+            queue.push(i)
+        }
+        if queue.len() > head && i - queue[head] >= length { head += 1 }
+        out.push(if queue.len() > head { queue[head] } else { n })
+    }
+    out
+}
+
+/// mo_rolling_extreme is pandas `rolling(length, min_periods).max()` or `.min()`.
+priv fn mo_rolling_extreme(x: [f64], length: u64, min_periods: u64, want_max: bool) -> Vec<f64> {
+    let n = x.len()
+    let index = mo_rolling_extreme_index(x, length, want_max)
+    let out = missing(n)
+    let present: u64 = 0
+    for i in 0..n {
+        if !is_na(x[i]) { present += 1 }
+        if i >= length && !is_na(x[i - length]) { present -= 1 }
+        if present >= min_periods && index[i] < n { out[i] = x[index[i]] }
+    }
+    out
+}
+
+/// MoSum is the state of pandas' Kahan-compensated rolling sum.
+@derive(Copy)
+priv struct MoSum {
+    total: f64 = 0.0
+    added: f64 = 0.0
+    removed: f64 = 0.0
+    count: u64 = 0
+    negative: u64 = 0
+    previous: f64 = 0.0
+    same: u64 = 0
+}
+
+priv fn MoSum.add(mut s: MoSum, v: f64) {
+    if is_na(v) { return }
+    s.count += 1
+    let y = v - s.added
+    let t = s.total + y
+    s.added = t - s.total - y
+    s.total = t
+    if std.f64.copysign(1.0, v) < 0.0 { s.negative += 1 }
+    s.same = if v == s.previous { s.same + 1 } else { 1 }
+    s.previous = v
+}
+
+priv fn MoSum.remove(mut s: MoSum, v: f64) {
+    if is_na(v) { return }
+    s.count -= 1
+    let y = -v - s.removed
+    let t = s.total + y
+    s.removed = t - s.total - y
+    s.total = t
+    if std.f64.copysign(1.0, v) < 0.0 { s.negative -= 1 }
+}
+
+/// MoSum.slide moves the window of `length` bars so that it ends on bar `i`. A window of one
+/// bar restarts, as pandas does when two windows do not overlap.
+priv fn MoSum.slide(mut s: MoSum, x: [f64], i: u64, length: u64) {
+    if i == 0 || length == 1 {
+        s = MoSum { previous: x[i] }
+    } else if i >= length {
+        s.remove(x[i - length])
+    }
+    s.add(x[i])
+}
+
+/// mo_rolling_sum is pandas `rolling(length).sum()`.
+priv fn mo_rolling_sum(x: [f64], length: u64) -> Vec<f64> {
+    let n = x.len()
+    let out = missing(n)
+    let s = MoSum {}
+    for i in 0..n {
+        s.slide(x, i, length)
+        if s.count < length { continue }
+        out[i] = if s.same >= s.count { s.previous * s.count.to_f64() } else { s.total }
+    }
+    out
+}
+
+/// mo_rolling_mean is pandas `rolling(length).mean()`, with its exact result for a constant
+/// window and its clamp to zero when rounding flips the sign.
+priv fn mo_rolling_mean(x: [f64], length: u64) -> Vec<f64> {
+    let n = x.len()
+    let out = missing(n)
+    let s = MoSum {}
+    for i in 0..n {
+        s.slide(x, i, length)
+        if s.count < length { continue }
+        let mean = s.total / s.count.to_f64()
+        if s.same >= s.count {
+            mean = s.previous
+        } else if s.negative == 0 && mean < 0.0 {
+            mean = 0.0
+        } else if s.negative == s.count && mean > 0.0 {
+            mean = 0.0
+        }
+        out[i] = mean
+    }
+    out
+}
+
+/// MoVariance is the state of pandas' rolling Welford variance.
+@derive(Copy)
+priv struct MoVariance {
+    count: f64 = 0.0
+    mean: f64 = 0.0
+    squares: f64 = 0.0
+    added: f64 = 0.0
+    removed: f64 = 0.0
+    unstable: bool = false
+}
+
+// pandas recomputes a window once the sum of squares shrinks by more than this factor.
+priv const MO_INVERSE_CONDITION: f64 = 1000.0
+
+priv fn MoVariance.check(mut s: MoVariance, before: f64) {
+    if before * (std.f64.EPSILON * MO_INVERSE_CONDITION) > s.squares { s.unstable = true }
+}
+
+priv fn MoVariance.add(mut s: MoVariance, v: f64) {
+    if is_na(v) { return }
+    let before = s.squares
+    s.count += 1.0
+    let previous_mean = s.mean - s.added
+    let y = v - s.added
+    let t = y - s.mean
+    s.added = t + s.mean - y
+    s.mean = s.mean + t / s.count
+    s.squares = s.squares + (v - previous_mean) * (v - s.mean)
+    s.check(before)
+}
+
+priv fn MoVariance.remove(mut s: MoVariance, v: f64) {
+    if is_na(v) { return }
+    let before = s.squares
+    s.count -= 1.0
+    if s.count == 0.0 {
+        s.mean = 0.0
+        s.squares = 0.0
+        s.unstable = false
+        return
+    }
+    let previous_mean = s.mean - s.removed
+    let y = v - s.removed
+    let t = y - s.mean
+    s.removed = t + s.mean - y
+    s.mean = s.mean - t / s.count
+    s.squares = s.squares - (v - previous_mean) * (v - s.mean)
+    s.check(before)
+}
+
+/// mo_rolling_variance is pandas `rolling(length).var(ddof=0)`, including the rounding residue
+/// it leaves on a window that has just become constant.
+priv fn mo_rolling_variance(x: [f64], length: u64) -> Vec<f64> {
+    let n = x.len()
+    let out = missing(n)
+    let s = MoVariance {}
+    for i in 0..n {
+        let restart = i == 0 || length == 1
+        if !restart {
+            if i >= length { s.remove(x[i - length]) }
+            s.add(x[i])
+        }
+        if restart || s.unstable {
+            s = MoVariance {}
+            let first = if i + 1 > length { i + 1 - length } else { 0 }
+            for j in first..i + 1 { s.add(x[j]) }
+            s.unstable = false
+        }
+        if s.count >= length.to_f64() { out[i] = s.squares / s.count }
+    }
+    out
+}
+
+/// mo_dot is OpenBLAS `ddot` of `x[start..start + length]` with a constant `weight`: fused
+/// multiply-adds in four lanes over blocks of 16, then one at a time.
+priv fn mo_dot(x: [f64], start: u64, length: u64, weight: f64) -> f64 {
+    let blocked = length - length % MO_DOT_BLOCK
+    let total = 0.0
+    if blocked > 0 {
+        let lanes: [f64; 16] = [0.0; 16]
+        let wide = length - length % MO_DOT_WIDE_BLOCK
+        let i: u64 = 0
+        if wide > 0 {
+            let z: [f64; 32] = [0.0; 32]
+            while i < wide {
+                for j in 0..MO_DOT_WIDE_BLOCK { z[j] = std.f64.fma(x[start + i + j], weight, z[j]) }
+                i += MO_DOT_WIDE_BLOCK
+            }
+            for r in 0u64..4 {
+                for l in 0u64..4 { lanes[r * 4 + l] = z[r * 8 + l] + z[r * 8 + l + 4] }
+            }
+        }
+        while i < blocked {
+            for j in 0..MO_DOT_BLOCK { lanes[j] = std.f64.fma(x[start + i + j], weight, lanes[j]) }
+            i += MO_DOT_BLOCK
+        }
+        let s: [f64; 4] = [0.0; 4]
+        for l in 0u64..4 { s[l] = ((lanes[l] + lanes[4 + l]) + lanes[8 + l]) + lanes[12 + l] }
+        total = (s[0] + s[2]) + (s[1] + s[3])
+    }
+    for i in blocked..length { total = std.f64.fma(x[start + i], weight, total) }
+    total
+}
+
+/// mo_convolved_sma is pandas-ta's `sma`, a numba convolution with 1 / length: every window is
+/// summed on its own, and a window holding a missing value is missing.
+priv fn mo_convolved_sma(x: [f64], length: u64) -> Vec<f64> {
+    let n = x.len()
+    let out = missing(n)
+    if length > n { return out }
+    let weight = 1.0 / length.to_f64()
+    for first in 0..n - length + 1 { out[first + length - 1] = mo_dot(x, first, length, weight) }
+    out
+}
+
+/// mo_write_empty writes an object of empty series, wickworks' answer when pandas-ta returns
+/// no frame.
+priv fn mo_write_empty(mut w: JsonWriter, keys: [str]) {
+    w.begin_object()
+    for key in keys {
+        w.key(key)
+        w.begin_array()
+        w.end_array()
+    }
+    w.end_object()
+}
+
+/// mo_write_pair writes an object of two series.
+priv fn mo_write_pair(mut w: JsonWriter, first: str, x: [f64], second: str, y: [f64]) {
+    w.begin_object()
+    w.key(first)
+    w.series(x)
+    w.key(second)
+    w.series(y)
+    w.end_object()
+}

@@ -1,0 +1,38 @@
+namespace wicks
+
+/// param looks up the first of `names` present in `params`.
+pub fn param(params: std.json.Value, names: [str]) -> Option<std.json.Value> {
+    for name in names {
+        if params.get_view(name) is .Some(v) { return .Some(v.to_owned()) }
+    }
+    .None
+}
+
+/// param_u64 reads a whole-number parameter under any of `names`, or `fallback` when absent.
+/// Validation has already refused values that are not positive integers.
+pub fn param_u64(params: std.json.Value, names: [str], fallback: u64) -> u64 {
+    let .Some(v) = param(params, names) else { return fallback }
+    if v.as_u64() is .Some(n) { return n }
+    if v.as_f64() is .Some(x) { return x.to_u64() }
+    // A validated integer too large even for f64 saturates.
+    if v.is_number() { return std.u64.MAX }
+    fallback
+}
+
+/// param_f64 reads a number parameter under any of `names`, or `fallback` when absent.
+pub fn param_f64(params: std.json.Value, names: [str], fallback: f64) -> f64 {
+    let .Some(v) = param(params, names) else { return fallback }
+    v.as_f64() ?? fallback
+}
+
+/// param_bool reads a boolean parameter under any of `names`, or `fallback` when absent.
+pub fn param_bool(params: std.json.Value, names: [str], fallback: bool) -> bool {
+    let .Some(v) = param(params, names) else { return fallback }
+    v.as_bool() ?? fallback
+}
+
+/// param_str reads a string parameter under any of `names`, or `fallback` when absent.
+pub fn param_str(params: std.json.Value, names: [str], fallback: str) -> str {
+    let .Some(v) = param(params, names) else { return fallback.clone() }
+    v.as_str() ?? fallback.clone()
+}

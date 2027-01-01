@@ -1,0 +1,12 @@
+[
+  {"name": "rsi one bar short", "indicators": {"rsi": true}, "bars": 14},
+  {"name": "rsi exactly enough", "indicators": {"rsi": true}, "bars": 15, "accepted": true},
+  {"name": "several deficits", "indicators": {"z": {"type": "sma", "length": 200}, "rsi": true, "obv": true, "a'b": {"type": "ema"}}, "bars": 20},
+  {"name": "summary floor", "indicators": {"price": true}, "bars": 49},
+  {"name": "summary floor reached", "indicators": {"price": true}, "bars": 50, "accepted": true},
+  {"name": "no bars at all", "indicators": {"obv": true, "psar": true}, "bars": 0},
+  {"name": "bad parameters win over deficits", "indicators": {"sma": {"length": 500}, "rsi": {"length": 0}}, "bars": 5},
+  {"name": "repeated output keeps the first place and the last spec", "indicatorsText": "{\"a\": {\"type\": \"sma\", \"length\": 500}, \"b\": {\"type\": \"sma\", \"length\": 300}, \"a\": {\"type\": \"sma\", \"length\": 400}}", "bars": 100},
+  {"name": "outputs named like the envelope", "indicators": {"symbol": {"type": "obv"}, "x": {"type": "ad"}, "candles": {"type": "obv"}, "timeframe": {"type": "ad"}}, "accepted": true},
+  {"name": "outputs that collide in camel case", "indicators": {"a_b": {"type": "obv"}, "c": {"type": "ad"}, "aB": {"type": "ad"}, "candles_": {"type": "obv"}}, "accepted": true}
+]

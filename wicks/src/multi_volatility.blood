@@ -1,0 +1,108 @@
+namespace wicks
+
+priv const MO_SQUEEZE_MOMENTUM: u64 = 12
+priv const MO_SQUEEZE_SMOOTHING: u64 = 6
+
+/// kc is the Keltner channel: EMA of the close plus and minus `scalar` Wilder ATRs.
+priv fn kc(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let length = param_u64(params, ["length"], 20)
+    let scalar = param_f64(params, ["scalar"], 2.0)
+    let atr_length = param_u64(params, ["atrLength", "atr_length"], 10)
+    let n = b.len()
+    if length > n {
+        mo_write_empty(mut w, ["upper", "middle", "lower"])
+        return
+    }
+    let middle = mo_ema(b.close, length)
+    let band = mo_atr(b, atr_length)
+    let lower = missing(n)
+    let upper = missing(n)
+    for i in 0..n {
+        lower[i] = middle[i] - scalar * band[i]
+        upper[i] = middle[i] + scalar * band[i]
+    }
+    w.begin_object()
+    w.key("lower")
+    w.series(lower)
+    w.key("middle")
+    w.series(middle)
+    w.key("upper")
+    w.series(upper)
+    w.end_object()
+}
+
+/// vortex is the sum of each bar's reach from the previous bar over the sum of true ranges.
+priv fn vortex(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let length = param_u64(params, ["length"], 14)
+    let n = b.len()
+    if length > n {
+        mo_write_empty(mut w, ["plus", "minus"])
+        return
+    }
+    let up = missing(n)
+    let down = missing(n)
+    for i in 1..n {
+        up[i] = std.f64.abs(b.high[i] - b.low[i - 1])
+        down[i] = std.f64.abs(b.low[i] - b.high[i - 1])
+    }
+    let ranges = mo_rolling_sum(mo_true_range(b), length)
+    let plus = mo_rolling_sum(up, length)
+    let minus = mo_rolling_sum(down, length)
+    for i in 0..n {
+        plus[i] /= ranges[i]
+        minus[i] /= ranges[i]
+    }
+    mo_write_pair(mut w, "plus", plus, "minus", minus)
+}
+
+/// squeeze is pandas-ta's momentum value with flags saying whether the Bollinger bands are
+/// inside the Keltner channel (`on`), outside it (`off`) or neither (`no`).
+priv fn squeeze(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let bb_length = param_u64(params, ["bbLength", "bb_length"], 20)
+    let kc_length = param_u64(params, ["kcLength", "kc_length"], 20)
+    let bb_std = param_f64(params, ["bbStd", "bb_std"], 2.0)
+    let kc_scalar = param_f64(params, ["kcScalar", "kc_scalar"], 1.5)
+    let n = b.len()
+    let longest = std.num.max(
+        std.num.max(bb_length, kc_length),
+        std.num.max(MO_SQUEEZE_MOMENTUM, MO_SQUEEZE_SMOOTHING),
+    )
+    // A band length of 1 makes pandas-ta raise, so wickworks has no values for it.
+    if longest >= n || bb_length == 1 || kc_length == 1 {
+        mo_write_empty(mut w, ["value", "on", "off", "no"])
+        return
+    }
+    let momentum = missing(n)
+    for i in MO_SQUEEZE_MOMENTUM..n { momentum[i] = b.close[i] - b.close[i - MO_SQUEEZE_MOMENTUM] }
+    let value = mo_convolved_sma(momentum, MO_SQUEEZE_SMOOTHING)
+
+    let bb_middle = mo_convolved_sma(b.close, bb_length)
+    let variance = mo_rolling_variance(b.close, bb_length)
+    let kc_middle = mo_convolved_sma(b.close, kc_length)
+    let kc_range = mo_convolved_sma(mo_true_range(b), kc_length)
+    let on = missing(n)
+    let off = missing(n)
+    let neither = missing(n)
+    for i in 0..n {
+        let deviation = bb_std * std.f64.sqrt(variance[i])
+        let bb_lower = bb_middle[i] - deviation
+        let bb_upper = bb_middle[i] + deviation
+        let kc_lower = kc_middle[i] - kc_scalar * kc_range[i]
+        let kc_upper = kc_middle[i] + kc_scalar * kc_range[i]
+        let inside = bb_lower > kc_lower && bb_upper < kc_upper
+        let outside = bb_lower < kc_lower && bb_upper > kc_upper
+        on[i] = if inside { 1.0 } else { 0.0 }
+        off[i] = if outside { 1.0 } else { 0.0 }
+        neither[i] = if inside || outside { 0.0 } else { 1.0 }
+    }
+    w.begin_object()
+    w.key("value")
+    w.series(value)
+    w.key("on")
+    w.series(on)
+    w.key("off")
+    w.series(off)
+    w.key("no")
+    w.series(neither)
+    w.end_object()
+}

@@ -1,0 +1,179 @@
+namespace wicks
+
+/// an_round is Python's `round(x, decimals)` on a finite value: the exact binary value rounded
+/// to `decimals` places, ties to even. NaN and infinity become NA, as `safe_float` returns None.
+pub fn an_round(x: f64, decimals: u64) -> f64 {
+    if !std.f64.is_finite(x) { return NA }
+    let text = std.text.fmt_f64_fixed_ties_even(x, decimals)
+    std.num.parse_f64(text) catch {
+        std.Malformed { .. } => NA
+    }
+}
+
+/// an_window_mean is pandas-ta's `sma` value on bar `end`: `np.convolve(ones(n) / n, x)` over the
+/// `n` values ending there. numpy sums up to 11 terms in order, and longer windows with
+/// OpenBLAS' AVX-512 `ddot` (fused multiply-add into 32 then 16 lanes, then a fused tail), which
+/// is repeated here so that sums land on the same side of a rounding boundary.
+pub fn an_window_mean(x: [f64], end: u64, n: u64) -> f64 {
+    let start = end + 1 - n
+    let scale = 1.0 / n.to_f64()
+    if n <= 11 {
+        let total = 0.0
+        for i in 0..n { total += x[start + i] * scale }
+        return total
+    }
+    let blocks16 = n - n % 16
+    let blocks32 = n - n % 32
+    let wide: Vec<f64> = Vec.filled(32, 0.0)
+    let i: u64 = 0
+    while i < blocks32 {
+        for lane in 0..32 {
+            wide[lane] = std.f64.fma(x[start + i], scale, wide[lane])
+            i += 1
+        }
+    }
+    let narrow: Vec<f64> = Vec.filled(16, 0.0)
+    for a in 0..4 {
+        for v in 0..4 { narrow[a * 4 + v] = wide[a * 8 + v] + wide[a * 8 + v + 4] }
+    }
+    while i < blocks16 {
+        for lane in 0..16 {
+            narrow[lane] = std.f64.fma(x[start + i], scale, narrow[lane])
+            i += 1
+        }
+    }
+    let sums: Vec<f64> = Vec.filled(4, 0.0)
+    for v in 0..4 { sums[v] = ((narrow[v] + narrow[4 + v]) + narrow[8 + v]) + narrow[12 + v] }
+    let total = 0.0
+    if blocks16 > 0 { total = (sums[0] + sums[2]) + (sums[1] + sums[3]) }
+    while i < n {
+        total = std.f64.fma(x[start + i], scale, total)
+        i += 1
+    }
+    total
+}
+
+/// an_pairwise_sum is numpy's `sum` of up to 128 values: in order below 8 values, otherwise
+/// eight running sums combined in pairs, then the remaining values in order.
+pub fn an_pairwise_sum(x: [f64]) -> f64 {
+    let n = x.len()
+    if n < 8 {
+        let total = 0.0
+        for i in 0..n { total += x[i] }
+        return total
+    }
+    if n > 128 {
+        let half = n / 2 - (n / 2) % 8
+        return an_pairwise_sum(x[0..half]) + an_pairwise_sum(x[half..n])
+    }
+    let r: Vec<f64> = Vec.filled(8, 0.0)
+    for j in 0..8 { r[j] = x[j] }
+    let i: u64 = 8
+    while i < n - n % 8 {
+        for j in 0..8 { r[j] += x[i + j] }
+        i += 8
+    }
+    let total = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]))
+    while i < n {
+        total += x[i]
+        i += 1
+    }
+    total
+}
+
+/// an_ewm is pandas `ewm(com=com, adjust=False).mean()` with `ignore_na=False`. Like pandas it
+/// leaves the average untouched when the next value equals it. pandas weights differently when
+/// `com` is exactly 1, which no caller passes.
+pub fn an_ewm(x: [f64], com: f64) -> Vec<f64> {
+    let n = x.len()
+    let out = missing(n)
+    let alpha = 1.0 / (1.0 + com)
+    let decay = 1.0 - alpha
+    let average: f64 = NA
+    let old_weight: f64 = 1.0
+    for i in 0..n {
+        let v = x[i]
+        if !is_na(average) {
+            old_weight *= decay
+            if !is_na(v) {
+                if average != v {
+                    average = old_weight * average + alpha * v
+                    average /= old_weight + alpha
+                }
+                old_weight = 1.0
+            }
+        } else if !is_na(v) {
+            average = v
+        }
+        out[i] = average
+    }
+    out
+}
+
+/// an_presma puts the mean of the present values among the first `length` on bar `length - 1`
+/// and makes the bars before it missing, as pandas-ta's `presma` does.
+pub fn an_presma(x: [f64], length: u64) -> Vec<f64> {
+    let head: Vec<f64> = Vec.filled(length, 0.0)
+    let count: u64 = 0
+    for i in 0..length {
+        if !is_na(x[i]) {
+            head[i] = x[i]
+            count += 1
+        }
+    }
+    let seeded = x.to_vec()
+    for i in 0..length { seeded[i] = NA }
+    if count > 0 { seeded[length - 1] = an_pairwise_sum(head) / count.to_f64() }
+    seeded
+}
+
+/// an_ema is pandas-ta's `ema(length)`. It is all missing when there are fewer than `length`
+/// values.
+pub fn an_ema(x: [f64], length: u64) -> Vec<f64> {
+    let n = x.len()
+    if n < length { return missing(n) }
+    let seeded = an_presma(x, length)
+    an_ewm(seeded, (length.to_f64() - 1.0) / 2.0)
+}
+
+/// an_rma is pandas' `ewm(alpha=1 / length, adjust=False).mean()`.
+pub fn an_rma(x: [f64], length: u64) -> Vec<f64> {
+    let alpha = 1.0 / length.to_f64()
+    an_ewm(x, (1.0 - alpha) / alpha)
+}
+
+/// an_highest returns the largest of `x[from..to]`.
+pub fn an_highest(x: [f64], from: u64, to: u64) -> f64 {
+    let best = x[from]
+    for i in from + 1..to {
+        if x[i] > best { best = x[i] }
+    }
+    best
+}
+
+/// an_lowest returns the smallest of `x[from..to]`.
+pub fn an_lowest(x: [f64], from: u64, to: u64) -> f64 {
+    let best = x[from]
+    for i in from + 1..to {
+        if x[i] < best { best = x[i] }
+    }
+    best
+}
+
+test "an_round rounds the exact binary value, ties to even" {
+    assert an_round(0.0078125, 6) == 0.007812
+    assert an_round(2.675, 2) == 2.67
+    assert is_na(an_round(std.f64.INFINITY, 6))
+}
+
+test "an_window_mean averages the window ending on a bar" {
+    let x: Vec<f64> = Vec.filled(60, 2.0)
+    assert an_window_mean(x, 59, 3) == 2.0
+    assert an_window_mean(x, 59, 50) == 2.0
+}
+
+test "an_ewm keeps a constant series exact" {
+    let x: Vec<f64> = Vec.filled(40, 1.1)
+    let e = an_ewm(x, 10.0)
+    assert e[39] == 1.1
+}

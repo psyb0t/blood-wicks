@@ -1,0 +1,33 @@
+namespace wicks
+
+/// AnalysisCache holds the shared analysis pass (indicator columns, SMC objects, summaries) that
+/// wickworks' `Context.analysis()` builds at most once per request. `data` holds one element once
+/// `ready` is true.
+pub struct AnalysisCache {
+    pub ready: bool
+    pub data: Vec<AnData>
+}
+
+/// AnalysisCache.empty is the cache before any output asked for the analysis pass.
+pub fn AnalysisCache.empty() -> AnalysisCache { AnalysisCache { ready: false, data: [] } }
+
+/// run_analysis writes the outputs read from the analysis pass. It returns false when `kind`
+/// is not one of them.
+pub fn run_analysis(mut ctx: Context, kind: str, params: std.json.Value, mut w: JsonWriter) -> bool {
+    if !an_is_output(kind) { return false }
+    if !ctx.analysis.ready {
+        let data = an_analyze(ctx.bars)
+        ctx.analysis.data.push(move data)
+        ctx.analysis.ready = true
+    }
+    an_write(ctx.bars, ctx.analysis.data[0], kind, params, mut w)
+    true
+}
+
+priv fn an_is_output(kind: str) -> bool {
+    match kind {
+        "orderBlocks" | "fvg" | "fvgs" | "bosChoch" | "swingLevels" | "srLevels" => true,
+        "recentRange" | "price" | "levels" | "momentum" | "volume" | "position" | "slope" => true,
+        _ => false,
+    }
+}

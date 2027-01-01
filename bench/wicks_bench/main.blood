@@ -1,0 +1,272 @@
+namespace wicks_bench
+
+priv const USAGE: str = """
+Usage:
+  wicks-bench BARS.csv TYPE REPEAT SYMBOL TIMEFRAME
+
+Times one indicator type with default parameters in-process: the bars are parsed once, every
+measurement runs once as warm-up and then REPEAT times. Prints one JSON line on stdout with the
+median and minimum nanoseconds of three measurements:
+  compute   the indicator routine alone, without JSON (null when wicks exports no such routine)
+  output    the registry dispatch for that type writing its JSON value (no request checks)
+  response  wicks.compute: request checks, the indicator and the whole response JSON
+"""
+
+priv const OK: u8 = 0
+priv const FAILED: u8 = 1
+priv const BAD_USAGE: u8 = 2
+priv const ARG_COUNT: u64 = 5
+/// BENCH_MIN_BARS is wicks' own default bar minimum, so the benchmark needs no environment.
+priv const BENCH_MIN_BARS: u64 = wicks.DEFAULT_MIN_BARS
+
+/// Timing is the median and minimum of one measurement, in nanoseconds.
+@derive(Copy)
+priv struct Timing {
+    median: u64
+    min: u64
+}
+
+/// bench_copy returns a copy of the bars, made outside the timed region for routines that take
+/// their bars by move.
+priv fn bench_copy(b: wicks.Bars) -> wicks.Bars {
+    wicks.Bars {
+        time: b.time.clone(),
+        open: b.open.clone(),
+        high: b.high.clone(),
+        low: b.low.clone(),
+        close: b.close.clone(),
+        volume: b.volume.clone(),
+    }
+}
+
+/// bench_summary sorts the samples and returns their median and minimum.
+priv fn bench_summary(move samples: Vec<u64>) -> Timing {
+    samples.sort()
+    let n = samples.len()
+    let median = if n % 2 == 1 { samples[n / 2] } else { (samples[n / 2 - 1] + samples[n / 2]) / 2 }
+    Timing { median, min: samples[0] }
+}
+
+/// bench_has_compute reports whether wicks exports the indicator routine behind `kind`, so
+/// bench_compute can call it.
+priv fn bench_has_compute(kind: str) -> bool {
+    match kind {
+        "rsi" | "ema" | "sma" | "atr" | "mfi" | "vwap" | "macd" | "stoch" | "adx" => true,
+        "bbands" | "donchian" | "willr" | "cci" | "roc" | "mom" | "natr" | "uo" => true,
+        "obv" | "ad" | "cmf" | "adosc" | "vwma" | "fvg" | "fvgs" => true,
+        "hma" | "wma" | "dema" | "tema" | "t3" | "kama" | "alma" | "linreg" | "jma" => true,
+        "zlma" | "rma" | "fwma" | "swma" | "sinwma" | "trima" => true,
+        _ => false,
+    }
+}
+
+/// bench_last returns the last value of a column, or zero for an empty one. Reading it keeps
+/// the compiler from dropping the computation whose result is otherwise unused.
+priv fn bench_last(x: [f64]) -> f64 {
+    if x.len() == 0 { return 0.0 }
+    x[x.len() - 1]
+}
+
+/// bench_compute runs the indicator routine behind `kind` with wickworks' default parameters,
+/// the same calls wicks' registry dispatch makes, and returns the last value of one output
+/// column (fvg: the number of gaps). A type bench_has_compute rejects returns zero.
+priv fn bench_compute(kind: str, b: wicks.Bars) -> f64 {
+    let c = b.close
+    match kind {
+        "rsi" => bench_last(wicks.rsi(c, 14)),
+        "ema" => bench_last(wicks.ema(c, 50)),
+        "sma" => bench_last(wicks.sma(c, 21)),
+        "atr" => bench_last(wicks.atr(b, 14)),
+        "mfi" => bench_last(wicks.mfi(b, 14)),
+        "vwap" => bench_last(wicks.vwap(b, "D", 0)),
+        "macd" => bench_last(wicks.macd(c, 12, 26, 9).hist),
+        "stoch" => bench_last(wicks.stoch(b, 14, 3, 3).d),
+        "adx" => bench_last(wicks.adx(b, 14).adx),
+        "bbands" => bench_last(wicks.bbands(c, 20, 2.0).upper),
+        "donchian" => bench_last(wicks.donchian(b, 20).upper),
+        "willr" => bench_last(wicks.willr(b, 14)),
+        "cci" => bench_last(wicks.cci(b, 20, 0.015)),
+        "roc" => bench_last(wicks.roc(c, 10)),
+        "mom" => bench_last(wicks.mom(c, 10)),
+        "natr" => bench_last(wicks.natr(b, 14)),
+        "uo" => bench_last(wicks.uo(b, 7, 14, 28)),
+        "obv" => bench_last(wicks.obv(b)),
+        "ad" => bench_last(wicks.ad(b)),
+        "cmf" => bench_last(wicks.cmf(b, 20)),
+        "adosc" => bench_last(wicks.adosc(b, 3, 10)),
+        "vwma" => bench_last(wicks.vwma(b, 10)),
+        "hma" => bench_last(wicks.hma(c, 21)),
+        "wma" => bench_last(wicks.wma(c, 21)),
+        "dema" => bench_last(wicks.dema(c, 21)),
+        "tema" => bench_last(wicks.tema(c, 21)),
+        "t3" => bench_last(wicks.t3(c, 10)),
+        "kama" => bench_last(wicks.kama(c, 10)),
+        "alma" => bench_last(wicks.alma(c, 10)),
+        "linreg" => bench_last(wicks.linreg(c, 14)),
+        "jma" => bench_last(wicks.jma(c, 7)),
+        "zlma" => bench_last(wicks.zlma(c, 10)),
+        "rma" => bench_last(wicks.rma(c, 10)),
+        "fwma" => bench_last(wicks.fwma(c, 10)),
+        "swma" => bench_last(wicks.swma(c, 10)),
+        "sinwma" => bench_last(wicks.sinwma(c, 14)),
+        "trima" => bench_last(wicks.trima(c, 10)),
+        "fvg" | "fvgs" => wicks.an_detect_fvgs(b).len().to_f64(),
+        _ => 0.0,
+    }
+}
+
+/// time_compute times the indicator routine alone.
+priv fn time_compute(kind: str, b: wicks.Bars, repeat: u64) -> Timing needs { std.sys.Clock } {
+    bench_compute(kind, b).black_box()
+    let samples: Vec<u64> = Vec.with_capacity(repeat)
+    for _ in 0..repeat {
+        let started = std.sys.Clock.now()
+        let n = bench_compute(kind, b)
+        samples.push(std.sys.Clock.now() - started)
+        n.black_box()
+    }
+    bench_summary(move samples)
+}
+
+/// bench_output runs the registry dispatch for one spec on a fresh context and returns the
+/// length of the JSON it wrote.
+priv fn bench_output(move bars: wicks.Bars, spec: wicks.Spec, symbol: str, timeframe: str) -> u64 {
+    let ctx = wicks.Context { bars: move bars, symbol: symbol.clone(), timeframe: timeframe.clone(), analysis: wicks.AnalysisCache.empty() }
+    let w = wicks.JsonWriter.new()
+    wicks.run_indicator(mut ctx, spec.kind, spec.params, mut w)
+    w.out.len()
+}
+
+/// time_output times the registry dispatch writing the output's JSON value.
+priv fn time_output(b: wicks.Bars, spec: wicks.Spec, symbol: str, timeframe: str, repeat: u64) -> Timing needs { std.sys.Clock } {
+    bench_output(bench_copy(b), spec, symbol, timeframe).black_box()
+    let samples: Vec<u64> = Vec.with_capacity(repeat)
+    for _ in 0..repeat {
+        let bars = bench_copy(b)
+        let started = std.sys.Clock.now()
+        let n = bench_output(move bars, spec, symbol, timeframe)
+        samples.push(std.sys.Clock.now() - started)
+        n.black_box()
+    }
+    bench_summary(move samples)
+}
+
+/// bench_request builds the request wicks.compute consumes, outside the timed region.
+priv fn bench_request(b: wicks.Bars, specs_text: str, symbol: str, timeframe: str) -> wicks.Request fails { wicks.RequestError } {
+    wicks.Request {
+        symbol: symbol.clone(),
+        timeframe: timeframe.clone(),
+        bars: bench_copy(b),
+        specs: wicks.parse_specs_text(specs_text)?,
+        huge_time: "",
+    }
+}
+
+/// time_response times wicks.compute, which checks the request and writes the whole response.
+priv fn time_response(b: wicks.Bars, specs_text: str, symbol: str, timeframe: str, repeat: u64) -> Timing
+    needs { std.sys.Clock }
+    fails { wicks.RequestError, wicks.ComputeError } {
+    wicks.compute(bench_request(b, specs_text, symbol, timeframe)?, BENCH_MIN_BARS)?.len().black_box()
+    let samples: Vec<u64> = Vec.with_capacity(repeat)
+    for _ in 0..repeat {
+        let req = bench_request(b, specs_text, symbol, timeframe)?
+        let started = std.sys.Clock.now()
+        let body = wicks.compute(move req, BENCH_MIN_BARS)?
+        samples.push(std.sys.Clock.now() - started)
+        body.len().black_box()
+    }
+    bench_summary(move samples)
+}
+
+priv fn write_timing(mut w: wicks.JsonWriter, name: str, t: Option<Timing>) {
+    w.key("${name}_median_ns")
+    if t is .Some(v) { w.integer(v.median.to_i64()) } else { w.null() }
+    w.key("${name}_min_ns")
+    if t is .Some(v) { w.integer(v.min.to_i64()) } else { w.null() }
+}
+
+priv fn fail_message(message: str) -> u8 needs { std.sys.Stdio } {
+    let w = wicks.JsonWriter.new()
+    w.begin_object()
+    w.key("error")
+    w.string(message)
+    w.end_object()
+    std.sys.Stdio.eprintln(w.out)
+    FAILED
+}
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if args.len() != ARG_COUNT {
+        std.sys.Stdio.eprintln(USAGE)
+        return BAD_USAGE
+    }
+    let kind = args[1].clone()
+    let symbol = args[3].clone()
+    let timeframe = args[4].clone()
+    let repeat = std.num.parse_u64(args[2]) catch {
+        std.Malformed { .. } => return fail_message("REPEAT is not a number"),
+        std.Overflow { .. } => return fail_message("REPEAT is too large"),
+    }
+    if repeat == 0 { return fail_message("REPEAT must be at least 1") }
+    let text = std.sys.Fs.read_text(args[0]) catch {
+        std.sys.IoError { .. } => return fail_message("could not read the bars"),
+        std.Malformed { .. } => return fail_message("the bars are not valid UTF-8"),
+    }
+    let bars = wicks.parse_csv_bars(text) catch {
+        wicks.RequestError.Schema { message } => return fail_message(message),
+        wicks.RequestError.Invalid { message } => return fail_message(message),
+        wicks.RequestError.Issues { issues } => return fail_message(wicks.request_error_text(issues)),
+        wicks.RequestError.Unparsable => return fail_message(wicks.PARSE_FAILED_MESSAGE),
+        wicks.RequestError.Unencodable => return fail_message(wicks.LONE_SURROGATE_MESSAGE),
+    }
+    let w_spec = wicks.JsonWriter.new()
+    w_spec.begin_object()
+    w_spec.key(kind)
+    w_spec.boolean(true)
+    w_spec.end_object()
+    let specs_text = w_spec.out
+    let response = time_response(bars, specs_text, symbol, timeframe, repeat) catch {
+        wicks.RequestError.Schema { message } => return fail_message(message),
+        wicks.RequestError.Invalid { message } => return fail_message(message),
+        wicks.RequestError.Issues { issues } => return fail_message(wicks.request_error_text(issues)),
+        wicks.RequestError.Unparsable => return fail_message(wicks.PARSE_FAILED_MESSAGE),
+        wicks.RequestError.Unencodable => return fail_message(wicks.LONE_SURROGATE_MESSAGE),
+        wicks.ComputeError.Unknown { message } => return fail_message(message),
+        wicks.ComputeError.Invalid { message } => return fail_message(message),
+        wicks.ComputeError.InsufficientBars { message, .. } => return fail_message(message),
+        wicks.ComputeError.Internal { message } => return fail_message(message),
+    }
+    let specs = wicks.parse_specs_text(specs_text) catch {
+        wicks.RequestError.Schema { message } => return fail_message(message),
+        wicks.RequestError.Invalid { message } => return fail_message(message),
+        wicks.RequestError.Issues { issues } => return fail_message(wicks.request_error_text(issues)),
+        wicks.RequestError.Unparsable => return fail_message(wicks.PARSE_FAILED_MESSAGE),
+        wicks.RequestError.Unencodable => return fail_message(wicks.LONE_SURROGATE_MESSAGE),
+    }
+    let output = time_output(bars, specs[0], symbol, timeframe, repeat)
+    let compute: Option<Timing> = if bench_has_compute(kind) { .Some(time_compute(kind, bars, repeat)) } else { .None }
+    let w = wicks.JsonWriter.new()
+    w.begin_object()
+    w.key("type")
+    w.string(kind)
+    w.key("bars")
+    w.integer(bars.len().to_i64())
+    w.key("repeat")
+    w.integer(repeat.to_i64())
+    write_timing(mut w, "compute", compute)
+    write_timing(mut w, "output", .Some(output))
+    write_timing(mut w, "response", .Some(response))
+    w.end_object()
+    w.out.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(w.out)) catch {
+        std.sys.IoError { .. } => return FAILED,
+    }
+    OK
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run(args.view_of())
+    }
+}

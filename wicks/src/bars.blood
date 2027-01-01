@@ -1,0 +1,47 @@
+namespace wicks
+
+/// Bars holds OHLCV bars column by column, oldest first. `time` is UTC unix seconds. Every
+/// column has the same length.
+pub struct Bars {
+    pub time: Vec<i64>
+    pub open: Vec<f64>
+    pub high: Vec<f64>
+    pub low: Vec<f64>
+    pub close: Vec<f64>
+    pub volume: Vec<f64>
+}
+
+/// Bars.with_capacity returns empty bars with room for `n` bars in every column.
+pub fn Bars.with_capacity(n: u64) -> Bars {
+    Bars {
+        time: Vec.with_capacity<i64>(n),
+        open: Vec.with_capacity<f64>(n),
+        high: Vec.with_capacity<f64>(n),
+        low: Vec.with_capacity<f64>(n),
+        close: Vec.with_capacity<f64>(n),
+        volume: Vec.with_capacity<f64>(n),
+    }
+}
+
+/// Bars.len returns the number of bars.
+pub fn Bars.len(b: Bars) -> u64 { b.close.len() }
+
+/// Bars.push appends one bar.
+pub fn Bars.push(mut b: Bars, time: i64, open: f64, high: f64, low: f64, close: f64, volume: f64) {
+    b.time.push(time)
+    b.open.push(open)
+    b.high.push(high)
+    b.low.push(low)
+    b.close.push(close)
+    b.volume.push(volume)
+}
+
+/// typical_price returns (high + low + close) / 3 for every bar.
+pub fn typical_price(b: Bars) -> Vec<f64> {
+    let n = b.len()
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        out.push((b.high[i] + b.low[i] + b.close[i]) / 3.0)
+    }
+    out
+}

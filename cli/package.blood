@@ -1,0 +1,32 @@
+Package {
+    name: "wicks_cli"
+    src: "."
+    entry: "wicks_cli.main"
+    caps: [Fs, Env, Stdio, Clock, Net, Process, Random, Scheduler]
+    deps: [
+        Dep { name: "wicks" }
+        Dep {
+            name: "aichteeteapee"
+            source: .Git { url: "https://github.com/psyb0t/blood-aichteeteapee.git", tag: "v0.1.0", path: "aichteeteapee" }
+        }
+        Dep {
+            name: "aichteeteapee.serbewr"
+            source: .Git { url: "https://github.com/psyb0t/blood-aichteeteapee.git", tag: "v0.1.0", path: "serbewr" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "aichteeteapee.emseepee"
+            source: .Git { url: "https://github.com/psyb0t/blood-aichteeteapee.git", tag: "v0.1.0", path: "emseepee" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "ctxerrors"
+            source: .Git { url: "https://github.com/psyb0t/blood-ctxerrors.git", tag: "v0.2.0", path: "ctxerrors" }
+        }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

@@ -1,0 +1,282 @@
+namespace wicks
+
+/// an_write writes the JSON value of one analysis output.
+pub fn an_write(b: Bars, data: AnData, kind: str, params: std.json.Value, mut w: JsonWriter) {
+    let history = param_bool(params, ["history"], false)
+    match kind {
+        "orderBlocks" => an_write_blocks(b, data, history, mut w),
+        "fvg" | "fvgs" => an_write_gaps(b, data, history, mut w),
+        "bosChoch" => an_write_breaks(b, data, history, mut w),
+        "swingLevels" => an_write_swings(b, data, history, mut w),
+        "srLevels" => an_write_sr(data, mut w),
+        "recentRange" => an_write_range(data, mut w),
+        "price" => w.number(data.price),
+        "levels" => an_write_levels(b, data, params, mut w),
+        "momentum" => an_write_momentum(data, mut w),
+        "volume" => an_write_volume(data, mut w),
+        "position" => an_write_position(b, data, params, mut w),
+        "slope" => an_write_slope(b, data, params, mut w),
+        _ => w.null(),
+    }
+}
+
+priv fn an_view(view: [u64], total: u64, history: bool) -> Vec<u64> {
+    if !history { return view.to_vec() }
+    let out = Vec.with_capacity<u64>(total)
+    for i in 0..total { out.push(i) }
+    out
+}
+
+priv fn an_number(mut w: JsonWriter, name: str, value: f64) {
+    w.key(name)
+    w.number(value)
+}
+
+priv fn an_text(mut w: JsonWriter, name: str, value: str) {
+    w.key(name)
+    w.string(value)
+}
+
+priv fn an_count(mut w: JsonWriter, name: str, value: u64) {
+    w.key(name)
+    w.integer(value.to_i64())
+}
+
+priv fn an_time(b: Bars, mut w: JsonWriter, name: str, bar: u64) {
+    w.key(name)
+    w.integer(b.time[bar])
+}
+
+priv fn an_optional_time(b: Bars, mut w: JsonWriter, name: str, bar: i64) {
+    w.key(name)
+    if bar == AN_NONE {
+        w.null()
+        return
+    }
+    w.integer(b.time[bar.to_u64()])
+}
+
+/// an_origin writes `time`, `originAt`, `confirmedAt` and `observedAsOf`.
+priv fn an_origin(b: Bars, mut w: JsonWriter, origin: u64, confirmed: u64) {
+    an_time(b, mut w, "time", origin)
+    an_time(b, mut w, "originAt", origin)
+    an_time(b, mut w, "confirmedAt", confirmed)
+    an_time(b, mut w, "observedAsOf", b.len() - 1)
+}
+
+priv fn an_side(kind: i64) -> str { if kind == 1 { "bullish" } else { "bearish" } }
+
+priv fn an_write_blocks(b: Bars, data: AnData, history: bool, mut w: JsonWriter) {
+    w.begin_array()
+    for k in an_view(data.block_view, data.blocks.len(), history) {
+        let block = data.blocks[k]
+        w.begin_object()
+        an_text(mut w, "type", an_side(block.kind))
+        an_number(mut w, "top", block.top)
+        an_number(mut w, "bottom", block.bottom)
+        an_count(mut w, "candleIdx", block.idx)
+        an_origin(b, mut w, block.idx, block.confirmed)
+        an_optional_time(b, mut w, "mitigatedWickAt", block.mitigated_wick)
+        an_optional_time(b, mut w, "mitigatedCloseAt", block.mitigated_close)
+        an_number(mut w, "distancePct", block.distance)
+        w.key("mitigatedWick")
+        w.boolean(block.mitigated_wick != AN_NONE)
+        w.key("mitigatedClose")
+        w.boolean(block.mitigated_close != AN_NONE)
+        an_count(mut w, "touchCount", block.touch_count)
+        w.key("touchEvents")
+        w.begin_array()
+        for i in block.touch_start..block.touch_start + block.touch_len {
+            w.integer(data.touches[i].to_i64())
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn an_write_gaps(b: Bars, data: AnData, history: bool, mut w: JsonWriter) {
+    w.begin_array()
+    for k in an_view(data.gap_view, data.gaps.len(), history) {
+        let gap = data.gaps[k]
+        w.begin_object()
+        an_text(mut w, "type", an_side(gap.kind))
+        an_number(mut w, "top", gap.top)
+        an_number(mut w, "bottom", gap.bottom)
+        an_count(mut w, "candleIdx", gap.idx)
+        an_origin(b, mut w, gap.idx, gap.idx + 1)
+        an_optional_time(b, mut w, "mitigatedAt", gap.mitigated)
+        an_number(mut w, "distancePct", gap.distance)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn an_write_breaks(b: Bars, data: AnData, history: bool, mut w: JsonWriter) {
+    w.begin_array()
+    for k in an_view(data.break_view, data.breaks.len(), history) {
+        let event = data.breaks[k]
+        w.begin_object()
+        an_text(mut w, "event", if event.is_choch { "CHoCH" } else { "BOS" })
+        an_text(mut w, "direction", an_side(event.direction))
+        an_number(mut w, "level", event.level)
+        an_time(b, mut w, "time", event.idx)
+        an_time(b, mut w, "originAt", event.idx)
+        an_time(b, mut w, "confirmedAt", event.confirmed)
+        an_time(b, mut w, "brokenAt", event.broken)
+        an_time(b, mut w, "observedAsOf", b.len() - 1)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn an_write_swings(b: Bars, data: AnData, history: bool, mut w: JsonWriter) {
+    w.begin_array()
+    for k in an_view(data.swing_view, data.swings.len(), history) {
+        let swing = data.swings[k]
+        w.begin_object()
+        an_text(mut w, "type", if swing.kind == 1 { "high" } else { "low" })
+        an_number(mut w, "level", swing.level)
+        an_origin(b, mut w, swing.idx, swing.confirmed)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn an_write_sr(data: AnData, mut w: JsonWriter) {
+    w.begin_array()
+    for level in data.sr {
+        w.begin_object()
+        an_number(mut w, "level", level.level)
+        an_text(mut w, "type", if level.kind == 1 { "resistance" } else { "support" })
+        an_number(mut w, "distancePct", level.distance_pct)
+        an_count(mut w, "touches", level.touches)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn an_write_range(data: AnData, mut w: JsonWriter) {
+    w.begin_object()
+    if !data.stub {
+        an_number(mut w, "high", data.high)
+        an_number(mut w, "low", data.low)
+        an_number(mut w, "periodHigh", data.period_high)
+        an_number(mut w, "periodLow", data.period_low)
+    }
+    w.end_object()
+}
+
+/// an_has_summary_vwap reports whether a summary asked for its own VWAP anchor or offset.
+priv fn an_has_summary_vwap(params: std.json.Value) -> bool {
+    param(params, ["vwapAnchor", "vwap_anchor", "vwapSessionOffset", "vwap_session_offset"]).is_some()
+}
+
+priv fn an_summary_vwap(b: Bars, params: std.json.Value) -> Vec<f64> {
+    let anchor = param_str(params, ["vwapAnchor", "vwap_anchor"], "D")
+    let offset: i64 = 0
+    if param(params, ["vwapSessionOffset", "vwap_session_offset"]) is .Some(v) {
+        offset = an_offset_seconds(v)
+    }
+    an_vwap(b, anchor, offset)
+}
+
+priv fn an_write_levels(b: Bars, data: AnData, params: std.json.Value, mut w: JsonWriter) {
+    w.begin_object()
+    if !data.stub {
+        let c = data.columns
+        let vwap = c.vwap
+        if an_has_summary_vwap(params) {
+            let line = an_summary_vwap(b, params)
+            vwap = line[line.len() - 1]
+        }
+        an_number(mut w, "ema21", an_round(c.ema21, 6))
+        an_number(mut w, "sma50", an_round(c.sma50, 6))
+        an_number(mut w, "sma100", an_round(c.sma100, 6))
+        an_number(mut w, "sma200", an_round(c.sma200, 6))
+        an_number(mut w, "atr", an_round(c.atr, 6))
+        an_number(mut w, "vwap", an_round(vwap, 6))
+        an_number(mut w, "donchianUpper", an_round(c.donchian_upper, 6))
+        an_number(mut w, "donchianLower", an_round(c.donchian_lower, 6))
+        an_number(mut w, "donchianMid", an_round(c.donchian_mid, 6))
+    }
+    w.end_object()
+}
+
+priv fn an_write_momentum(data: AnData, mut w: JsonWriter) {
+    w.begin_object()
+    if !data.stub {
+        an_number(mut w, "rsi", an_round(data.columns.rsi, 6))
+        an_number(mut w, "mfi", an_round(data.columns.mfi, 6))
+        an_number(mut w, "macdHist", an_round(data.columns.macd_hist, 6))
+        an_number(mut w, "macdLine", an_round(data.columns.macd, 6))
+        an_number(mut w, "macdSignal", an_round(data.columns.macd_signal, 6))
+        an_number(mut w, "adx", an_round(data.columns.adx, 6))
+        an_number(mut w, "stochK", an_round(data.columns.stoch_k, 6))
+        an_number(mut w, "stochD", an_round(data.columns.stoch_d, 6))
+    }
+    w.end_object()
+}
+
+priv fn an_write_volume(data: AnData, mut w: JsonWriter) {
+    w.begin_object()
+    if !data.stub {
+        an_number(mut w, "volRatio", an_round(data.columns.vol_ratio, 6))
+        an_number(mut w, "obv", an_round(data.columns.obv, 6))
+        w.key("isSpike")
+        w.boolean(data.columns.vol_ratio > 2.0)
+    }
+    w.end_object()
+}
+
+/// an_above writes "above" or "below" for a positive line value and nothing for a missing one.
+priv fn an_above(mut w: JsonWriter, name: str, price: f64, value: f64) {
+    if !(value > 0.0) { return }
+    an_text(mut w, name, if price > value { "above" } else { "below" })
+}
+
+/// an_direction writes "up" or "down" between two positive values and nothing when either is
+/// missing or they are equal.
+priv fn an_direction(mut w: JsonWriter, name: str, current: f64, old: f64) {
+    if !(current > 0.0) || !(old > 0.0) { return }
+    if current > old { an_text(mut w, name, "up") }
+    if current < old { an_text(mut w, name, "down") }
+}
+
+priv fn an_write_position(b: Bars, data: AnData, params: std.json.Value, mut w: JsonWriter) {
+    w.begin_object()
+    if !data.stub {
+        let c = data.columns
+        let vwap = c.vwap
+        if an_has_summary_vwap(params) {
+            let line = an_summary_vwap(b, params)
+            vwap = line[line.len() - 1]
+        }
+        an_above(mut w, "ema21", data.price, c.ema21)
+        an_above(mut w, "sma50", data.price, c.sma50)
+        an_above(mut w, "sma100", data.price, c.sma100)
+        an_above(mut w, "sma200", data.price, c.sma200)
+        an_above(mut w, "vwap", data.price, vwap)
+    }
+    w.end_object()
+}
+
+priv fn an_write_slope(b: Bars, data: AnData, params: std.json.Value, mut w: JsonWriter) {
+    w.begin_object()
+    if !data.stub && b.len() > AN_SLOPE_LOOKBACK {
+        let c = data.columns
+        let vwap = c.vwap
+        let vwap_prev = c.vwap_prev
+        if an_has_summary_vwap(params) {
+            let line = an_summary_vwap(b, params)
+            vwap = line[line.len() - 1]
+            vwap_prev = line[line.len() - 1 - AN_SLOPE_LOOKBACK]
+        }
+        an_direction(mut w, "ema21", c.ema21, c.ema21_prev)
+        an_direction(mut w, "sma50", c.sma50, c.sma50_prev)
+        an_direction(mut w, "sma100", c.sma100, c.sma100_prev)
+        an_direction(mut w, "sma200", c.sma200, c.sma200_prev)
+        an_direction(mut w, "vwap", vwap, vwap_prev)
+    }
+    w.end_object()
+}

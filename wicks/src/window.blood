@@ -1,0 +1,171 @@
+namespace wicks
+
+/// A missing value in an output series. Serialized as JSON null.
+pub const NA: f64 = std.f64.NAN
+
+/// is_na reports whether `x` is a missing value.
+pub fn is_na(x: f64) -> bool { std.f64.is_nan(x) }
+
+/// missing returns a series of `n` missing values.
+pub fn missing(n: u64) -> Vec<f64> { Vec.filled(n, NA) }
+
+/// sma is the simple moving average of `length` values: pandas `rolling(length).mean()`. The
+/// first `length - 1` values are missing, and so is any window that holds a missing value. The
+/// running sum is compensated (Kahan-Babuska), as pandas keeps it.
+pub fn sma(x: [f64], length: u64) -> Vec<f64> {
+    let n = x.len()
+    let out = missing(n)
+    if length == 0 || n < length { return out }
+    let sum = 0.0
+    let compensation = 0.0
+    let bad: u64 = 0
+    let size = length.to_f64()
+    for i in 0..n {
+        let v = x[i]
+        if is_na(v) { bad += 1 } else { kahan_add(mut sum, mut compensation, v) }
+        if i >= length {
+            let old = x[i - length]
+            if is_na(old) { bad -= 1 } else { kahan_add(mut sum, mut compensation, -old) }
+        }
+        if i + 1 >= length && bad == 0 { out[i] = (sum + compensation) / size }
+    }
+    out
+}
+
+/// kahan_add adds `v` to a Neumaier-compensated running sum.
+pub fn kahan_add(mut sum: f64, mut compensation: f64, v: f64) {
+    let t = sum + v
+    if std.f64.abs(sum) >= std.f64.abs(v) {
+        compensation += (sum - t) + v
+    } else {
+        compensation += (v - t) + sum
+    }
+    sum = t
+}
+
+/// ewm_from runs pandas `ewm(alpha, adjust=False).mean()` over `x` starting at its first
+/// present value. Missing values before that stay missing; a missing value later repeats the
+/// last average, and the next present value is weighted as pandas does with `ignore_na=False`.
+pub fn ewm_from(x: [f64], alpha: f64) -> Vec<f64> {
+    let n = x.len()
+    let out = missing(n)
+    let average: f64 = NA
+    let old_weight: f64 = 1.0
+    for i in 0..n {
+        let v = x[i]
+        if is_na(average) {
+            if !is_na(v) {
+                average = v
+                old_weight = 1.0
+                out[i] = average
+            }
+            continue
+        }
+        old_weight *= 1.0 - alpha
+        if !is_na(v) {
+            average = (old_weight * average + alpha * v) / (old_weight + alpha)
+            old_weight = 1.0
+        }
+        out[i] = average
+    }
+    out
+}
+
+/// ema is pandas-ta's `ema(close, length)` with its default `presma=True`: the first value is
+/// the mean of the first `length` inputs, on bar `length - 1`, then weight 2 / (length + 1).
+pub fn ema(x: [f64], length: u64) -> Vec<f64> {
+    let n = x.len()
+    if length == 0 || n < length { return missing(n) }
+    let seeded = presma(x, length)
+    ewm_from(seeded, 2.0 / (length.to_f64() + 1.0))
+}
+
+/// presma copies `x`, puts the mean of its first `length` values on bar `length - 1` and makes
+/// the bars before it missing, as pandas-ta's `presma` option does.
+pub fn presma(x: [f64], length: u64) -> Vec<f64> {
+    let seeded = x.to_vec()
+    let total = 0.0
+    let count: u64 = 0
+    for i in 0..length {
+        if !is_na(x[i]) {
+            total += x[i]
+            count += 1
+        }
+        seeded[i] = NA
+    }
+    seeded[length - 1] = if count > 0 { total / count.to_f64() } else { NA }
+    seeded
+}
+
+/// wilder is Wilder's average from his 1978 book: the simple mean of the first `length`
+/// present values, then (previous * (length - 1) + value) / length. A missing value has no
+/// output on its bar and leaves the average unchanged.
+pub fn wilder(x: [f64], length: u64) -> Vec<f64> {
+    let n = x.len()
+    let out = missing(n)
+    let total = 0.0
+    let seen: u64 = 0
+    let average = NA
+    let size = length.to_f64()
+    for i in 0..n {
+        let v = x[i]
+        if !std.f64.is_finite(v) { continue }
+        seen += 1
+        if seen <= length {
+            total += v
+            average = total / size
+        } else {
+            average = (average * (size - 1.0) + v) / size
+        }
+        if seen >= length { out[i] = average }
+    }
+    out
+}
+
+/// true_range is pandas-ta's `true_range`: on bar 0 the bar's own range, after that the largest
+/// of high - low, |high - previous close| and |previous close - low|. A zero high - low becomes
+/// machine epsilon, as pandas-ta's `non_zero_range` makes it.
+pub fn true_range(b: Bars) -> Vec<f64> {
+    let n = b.len()
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let range = b.high[i] - b.low[i]
+        let hl = if range == 0.0 { range + std.f64.EPSILON } else { range }
+        if i == 0 {
+            out.push(hl)
+            continue
+        }
+        let pc = b.close[i - 1]
+        out.push(std.f64.max(hl, std.f64.max(std.f64.abs(b.high[i] - pc), std.f64.abs(pc - b.low[i]))))
+    }
+    out
+}
+
+/// atr is pandas-ta's `atr(length)`: the true range seeded with the mean of its first `length`
+/// values, then pandas' `rma` (ewm with alpha 1 / length).
+pub fn atr(b: Bars, length: u64) -> Vec<f64> {
+    let n = b.len()
+    if length == 0 || n < length { return missing(n) }
+    let tr = true_range(b)
+    ewm_from(presma(tr, length), 1.0 / length.to_f64())
+}
+
+test "sma averages each window" {
+    let x: Vec<f64> = [1.0, 2.0, 3.0, 4.0]
+    let s = sma(x, 2)
+    assert is_na(s[0])
+    assert s[1] == 1.5 && s[3] == 3.5
+}
+
+test "wilder starts from the simple mean" {
+    let x: Vec<f64> = [2.0, 4.0, 6.0]
+    let w = wilder(x, 2)
+    assert is_na(w[0]) && w[1] == 3.0 && w[2] == 4.5
+}
+
+test "ema seeds with the mean of the first window" {
+    let x: Vec<f64> = [1.0, 3.0, 5.0]
+    let e = ema(x, 2)
+    assert is_na(e[0]) && e[1] == 2.0
+    assert std.f64.abs(e[2] - (2.0 + 2.0 / 3.0 * 3.0)) < 1.0e-12
+}

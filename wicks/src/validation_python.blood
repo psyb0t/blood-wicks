@@ -1,0 +1,414 @@
+namespace wicks
+
+// The Python behaviour wickworks' checks and messages depend on: repr and str of request
+// values, str.strip, str.isprintable and the duration grammar.
+
+/// VAL_INT_MAX_DIGITS is the most digits Python's int() reads from a string.
+priv const VAL_INT_MAX_DIGITS: u64 = 4300
+
+/// val_is_unicode_space reports whether `c` has the Unicode White_Space property.
+priv fn val_is_unicode_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202)
+        || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+/// val_is_py_space is Python's str.isspace: White_Space plus the four separators 0x1c..0x1f.
+priv fn val_is_py_space(c: u32) -> bool {
+    val_is_unicode_space(c) || (c >= 28 && c <= 31)
+}
+
+/// val_digit_value is the value of the Unicode decimal digit `c`, or 10 when `c` is not one.
+priv fn val_digit_value(c: u32) -> u32 {
+    let low: u64 = 0
+    let high = VAL_DIGIT_ZEROS.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if VAL_DIGIT_ZEROS[mid] <= c {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if low == 0 { return 10 }
+    let value = c - VAL_DIGIT_ZEROS[low - 1]
+    if value < 10 { value } else { 10 }
+}
+
+priv fn val_is_digit(c: u32) -> bool { val_digit_value(c) < 10 }
+
+priv fn val_is_printable(c: u32) -> bool {
+    let low: u64 = 0
+    let high = VAL_NONPRINTABLE.len() / 2
+    while low < high {
+        let mid = (low + high) / 2
+        if VAL_NONPRINTABLE[mid * 2] <= c {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low == 0 || c > VAL_NONPRINTABLE[low * 2 - 1]
+}
+
+/// val_strip trims whitespace from both ends: Python's set when `python` is true, the Unicode
+/// White_Space set otherwise.
+priv fn val_strip(s: str, python: bool) -> str {
+    let start = s.len()
+    let end = s.len()
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        let space = if python { val_is_py_space(c) } else { val_is_unicode_space(c) }
+        if !space {
+            if start == s.len() { start = at }
+            end = at + d.len
+        }
+        at += d.len
+    }
+    s[start..end].clone()
+}
+
+/// val_py_repr is Python's repr() of a string.
+pub fn val_py_repr(s: str) -> str {
+    let quote = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let out = quote.clone()
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        let piece: str = s[at..at + d.len].clone()
+        at += d.len
+        if piece == "\\" || piece == quote {
+            out.push("\\")
+            out.push(piece)
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c == 10 {
+            out.push("\\n")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c >= 32 && c != 127 && val_is_printable(c) {
+            out.push(piece)
+        } else if c <= 0xff {
+            out.push("\\x")
+            out.push(std.text.fmt_hex_u64(c.to_u64(), 2))
+        } else if c <= 0xffff {
+            out.push("\\u")
+            out.push(std.text.fmt_hex_u64(c.to_u64(), 4))
+        } else {
+            out.push("\\U")
+            out.push(std.text.fmt_hex_u64(c.to_u64(), 8))
+        }
+    }
+    out.push(quote)
+    out
+}
+
+/// val_is_int_literal reports whether a JSON number literal is an int to Python's json module:
+/// no fraction, no exponent, and not one of the NaN and Infinity constants.
+priv fn val_is_int_literal(text: str) -> bool {
+    !text.contains(".") && !text.contains("e") && !text.contains("E") && !text.contains("N")
+        && !text.contains("I")
+}
+
+/// val_py_float is Python's repr() of the float a JSON number literal reads as.
+priv fn val_py_float(v: std.json.Value) -> str {
+    let .Some(x) = pyj_float(v) else { return "inf" }
+    if std.f64.is_nan(x) { return "nan" }
+    if x == std.f64.INFINITY { return "inf" }
+    if x == 0.0 - std.f64.INFINITY { return "-inf" }
+    let text = ""
+    std.text.push_f64_shortest(mut text, x)
+    if !text.contains("e") { return text }
+    let parts = text.split("e")
+    let exponent = parts[1].clone()
+    let sign = if exponent.starts_with("-") { "-" } else { "+" }
+    let digits = exponent.replace("-", "")
+    let pad = if digits.len() < 2 { "0" } else { "" }
+    "${parts[0]}e$sign$pad$digits"
+}
+
+/// val_py_value_repr is Python's repr() of a value json.loads produced.
+priv fn val_py_value_repr(v: std.json.Value) -> str {
+    if v.is_null() { return "None" }
+    if v.as_bool() is .Some(b) { return if b { "True" } else { "False" } }
+    if v.as_str() is .Some(s) { return val_py_repr(s) }
+    if v is .Number { value } {
+        if !val_is_int_literal(value.text) { return val_py_float(v) }
+        return if value.text == "-0" { "0" } else { value.text.clone() }
+    }
+    let parts: Vec<str> = []
+    if v is .List { items } {
+        for i in 0..items.len() { parts.push(val_py_value_repr(items[i])) }
+        return "[${std.text.join(parts, ", ")}]"
+    }
+    let .Object { keys, values } = v else { return "" }
+    for slot in val_unique(keys.view_of()) {
+        parts.push("${val_py_repr(keys[slot.first])}: ${val_py_value_repr(values[slot.last])}")
+    }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+/// val_py_str is Python's str() of a value json.loads produced.
+priv fn val_py_str(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s }
+    val_py_value_repr(v)
+}
+
+/// val_py_type_name is Python's type(value).__name__ for a value json.loads produced.
+priv fn val_py_type_name(v: std.json.Value) -> str {
+    if v.is_null() { return "NoneType" }
+    if v.is_bool() { return "bool" }
+    if v.is_str() { return "str" }
+    if v.is_array() { return "list" }
+    if v.is_object() { return "dict" }
+    let .Number { value } = v else { return "" }
+    if val_is_int_literal(value.text) { "int" } else { "float" }
+}
+
+/// ValSlot is one distinct key of a list that may repeat keys: where it first appears and which
+/// entry holds its value. Python dicts keep the first position and the last value.
+@derive(Copy)
+priv struct ValSlot {
+    first: u64
+    last: u64
+}
+
+/// val_unique returns the slots of `keys` in first-appearance order.
+priv fn val_unique(keys: [str]) -> Vec<ValSlot> {
+    let order = Vec.with_capacity<u64>(keys.len())
+    for i in 0..keys.len() { order.push(i) }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering =>
+        if keys[a] < keys[b] { .Less } else if keys[b] < keys[a] { .Greater } else { a.cmp(b) }
+    }
+    let last: Vec<u64> = Vec.filled(keys.len(), std.u64.MAX)
+    let first: u64 = 0
+    for i in 0..order.len() {
+        if i == 0 || keys[order[i]] != keys[order[i - 1]] { first = order[i] }
+        last[first] = order[i]
+    }
+    let slots = Vec.with_capacity<ValSlot>(keys.len())
+    for i in 0..keys.len() {
+        if last[i] != std.u64.MAX { slots.push(ValSlot { first: i, last: last[i] }) }
+    }
+    slots
+}
+
+/// val_is_py_int reports whether Python's int() reads `s`, which carries no outer whitespace.
+priv fn val_is_py_int(s: str) -> bool {
+    let at: u64 = if s.starts_with("+") || s.starts_with("-") { 1 } else { 0 }
+    let digits: u64 = 0
+    let after_digit = false
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        at += d.len
+        if val_is_digit(c) {
+            digits += 1
+            after_digit = true
+            continue
+        }
+        if c != 95 || !after_digit { return false }
+        after_digit = false
+    }
+    after_digit && digits <= VAL_INT_MAX_DIGITS
+}
+
+/// val_is_duration_parts reports whether `s` is one or more `<digits><space?><h|m|s>` groups
+/// with nothing between or after them.
+priv fn val_is_duration_parts(s: str) -> bool {
+    let at: u64 = 0
+    let digits: u64 = 0
+    let spaced = false
+    let groups: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        let piece: str = s[at..at + d.len].clone()
+        at += d.len
+        if val_is_digit(c) && !spaced {
+            digits += 1
+            continue
+        }
+        if digits == 0 || digits > VAL_INT_MAX_DIGITS { return false }
+        if val_is_py_space(c) {
+            spaced = true
+            continue
+        }
+        match std.text.ascii_lower_str(piece) {
+            "h" | "m" | "s" => {},
+            _ => return false,
+        }
+        digits = 0
+        spaced = false
+        groups += 1
+    }
+    groups > 0 && digits == 0
+}
+
+/// val_is_duration reports whether wickworks' parse_duration accepts the value: null, a bool, a
+/// finite number, or a string such as "-1h30m" or "3600".
+priv fn val_is_duration(v: std.json.Value) -> bool {
+    if v.is_null() || v.is_bool() { return true }
+    if v.is_number() {
+        return val_is_int_literal(std.json.Value.encode(v)) || v.as_f64() is .Some(_)
+    }
+    let .Some(text) = v.as_str() else { return false }
+    let s = val_strip(text, true)
+    if s.is_empty() { return true }
+    if s.starts_with("+") || s.starts_with("-") {
+        let rest: str = s[1..s.len()].clone()
+        s = val_strip(rest, true)
+    }
+    val_is_py_int(s) || val_is_duration_parts(s)
+}
+
+/// VAL_MAX_TIMEDELTA_SECONDS is the most whole seconds a pandas Timedelta holds: its
+/// nanoseconds must fit an i64.
+priv const VAL_MAX_TIMEDELTA_SECONDS: u64 = 9_223_372_036
+
+/// VAL_LONG_S is "ſ" (U+017F). Python's case-insensitive `[hms]` matches it as "s", but
+/// lower() leaves it as is, so wickworks' unit lookup raises KeyError on it.
+priv const VAL_LONG_S: u32 = 0x17f
+
+priv const VAL_SECONDS_PER_HOUR: u64 = 3600
+priv const VAL_SECONDS_PER_MINUTE: u64 = 60
+
+/// val_duration_body strips a duration string and the sign that applies to all of it, as
+/// wickworks' parse_duration does.
+priv fn val_duration_body(text: str) -> str {
+    let s = val_strip(text, true)
+    if !s.starts_with("+") && !s.starts_with("-") { return s }
+    let rest: str = s[1..s.len()].clone()
+    val_strip(rest, true)
+}
+
+/// val_duration_unit_crashes reports whether wickworks' duration loop reaches an "ſ" unit
+/// before any gap or bad group, so it raises KeyError rather than ValueError.
+priv fn val_duration_unit_crashes(s: str) -> bool {
+    let at: u64 = 0
+    let digits: u64 = 0
+    let spaced = false
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        let piece: str = s[at..at + d.len].clone()
+        at += d.len
+        if val_is_digit(c) && !spaced {
+            digits += 1
+            continue
+        }
+        if digits == 0 || digits > VAL_INT_MAX_DIGITS { return false }
+        if val_is_py_space(c) {
+            spaced = true
+            continue
+        }
+        if c == VAL_LONG_S { return true }
+        match std.text.ascii_lower_str(piece) {
+            "h" | "m" | "s" => {},
+            _ => return false,
+        }
+        digits = 0
+        spaced = false
+    }
+    false
+}
+
+/// val_duration_crash is the text of what wickworks' parse_duration raises on the value when it
+/// is not ValueError or TypeError: OverflowError on an infinite number, or KeyError on an "ſ"
+/// unit. Its server answers both with HTTP 500. None when parse_duration does not raise those.
+priv fn val_duration_crash(v: std.json.Value) -> Option<str> {
+    if v.is_number() {
+        let .Some(x) = pyj_float(v) else { return .None }
+        if std.f64.is_nan(x) || std.f64.is_finite(x) { return .None }
+        return .Some(CRASH_INFINITY_TO_INT_TEXT.clone())
+    }
+    let .Some(text) = v.as_str() else { return .None }
+    let s = val_duration_body(text)
+    if val_is_py_int(s) || !val_duration_unit_crashes(s) { return .None }
+    .Some(val_py_repr(std.text.from_scalar(VAL_LONG_S)))
+}
+
+/// val_digits_exceed reports whether the decimal digits of `text`, ignoring signs and
+/// underscores, make a number above `limit`.
+priv fn val_digits_exceed(text: str, limit: u64) -> bool {
+    let value: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let digit = val_digit_value(d.c)
+        at += d.len
+        if digit >= 10 { continue }
+        value = value * 10 + digit.to_u64()
+        if value > limit { return true }
+    }
+    false
+}
+
+/// val_units_exceed reports whether a duration of `<digits><space?><h|m|s>` groups, which
+/// wickworks has accepted, adds up to more than `limit` seconds.
+priv fn val_units_exceed(s: str, limit: u64) -> bool {
+    let total: u64 = 0
+    let value: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        let piece: str = s[at..at + d.len].clone()
+        at += d.len
+        let digit = val_digit_value(c)
+        if digit < 10 {
+            value = value * 10 + digit.to_u64()
+            if value > limit { return true }
+            continue
+        }
+        let unit: u64 = match std.text.ascii_lower_str(piece) {
+            "h" => VAL_SECONDS_PER_HOUR,
+            "m" => VAL_SECONDS_PER_MINUTE,
+            "s" => 1,
+            _ => 0,
+        }
+        if unit == 0 { continue }
+        total += value * unit
+        if total > limit { return true }
+        value = 0
+    }
+    false
+}
+
+/// val_duration_exceeds_timedelta reports whether a duration wickworks accepts holds more
+/// seconds than a pandas Timedelta, which makes its VWAP code raise OutOfBoundsTimedelta.
+priv fn val_duration_exceeds_timedelta(v: std.json.Value) -> bool {
+    if v.is_number() {
+        let text = std.json.Value.encode(v)
+        if val_is_int_literal(text) { return val_digits_exceed(text, VAL_MAX_TIMEDELTA_SECONDS) }
+        let .Some(x) = v.as_f64() else { return false }
+        let magnitude = if x < 0.0 { -x } else { x }
+        return magnitude >= (VAL_MAX_TIMEDELTA_SECONDS + 1).to_f64()
+    }
+    let .Some(text) = v.as_str() else { return false }
+    let s = val_duration_body(text)
+    if val_is_py_int(s) { return val_digits_exceed(s, VAL_MAX_TIMEDELTA_SECONDS) }
+    val_units_exceed(s, VAL_MAX_TIMEDELTA_SECONDS)
+}
+
+/// val_int_overflows_float reports whether the value is a JSON integer too large for Python's
+/// float(), which raises OverflowError.
+priv fn val_int_overflows_float(v: std.json.Value) -> bool {
+    v.is_number() && val_is_int_literal(std.json.Value.encode(v)) && !(v.as_f64() is .Some(_))
+}
+
+test "repr quotes and escapes as python does" {
+    assert val_py_repr("rsi") == "'rsi'"
+    assert val_py_repr("a'b") == "\"a'b\""
+    assert val_py_repr("a'\"b") == "'a\\'\"b'"
+    assert val_py_repr("a\\\n\u{1}\u{a0}é\u{200b}") == "'a\\\\\\n\\x01\\xa0é\\u200b'"
+}
+
+test "repeated keys keep the first position and the last value" {
+    let keys: Vec<str> = ["b", "a", "b"]
+    let slots = val_unique(keys.view_of())
+    assert slots.len() == 2
+    assert slots[0].first == 0 && slots[0].last == 2 && slots[1].last == 1
+}

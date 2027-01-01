@@ -1,0 +1,113 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "aichteeteapee"
+      url: "https://github.com/psyb0t/blood-aichteeteapee.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "aa8085818675626d5e27ef78cdcef2c135f2ad04"
+      hash: "blake3:701c26ea3cc32fb243f524677d8834a93d3f717c5c35276120578b67b78cd0de"
+      path: "aichteeteapee"
+      deps: ["ctxerrors"]
+    }
+    LockedDep {
+      name: "aichteeteapee.emseepee"
+      url: "https://github.com/psyb0t/blood-aichteeteapee.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "aa8085818675626d5e27ef78cdcef2c135f2ad04"
+      hash: "blake3:5e52eb7b5945b92725c7a0026a48bf54aed4f32cc51ee35bf7c05f169628a757"
+      path: "emseepee"
+      deps: ["aichteeteapee", "aichteeteapee.serbewr", "ctxerrors", "http"]
+      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    }
+    LockedDep {
+      name: "aichteeteapee.serbewr"
+      url: "https://github.com/psyb0t/blood-aichteeteapee.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "aa8085818675626d5e27ef78cdcef2c135f2ad04"
+      hash: "blake3:adf37c0d61dfcf2dfae823f43384df63e218d1692cfdca68b4bd9651a856a23c"
+      path: "serbewr"
+      deps: ["aichteeteapee", "ctxerrors", "http"]
+      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    }
+    LockedDep {
+      name: "ctxerrors"
+      url: "https://github.com/psyb0t/blood-ctxerrors.git"
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "d94914d192660aa35165a2b0b126b755482814c5"
+      hash: "blake3:e87c6ec86121ab1ed9d1f791b1692c1a984ad952e580b846fe659e54658c9f4d"
+      path: "ctxerrors"
+    }
+    LockedDep {
+      name: "html"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:7b44134901587554e30a2448af4589fe8e8bf7d1c7ee732c5e4f19dc48d4404c"
+      path: "pkg/html"
+    }
+    LockedDep {
+      name: "http"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:f5ffc6d8b65db77945d09d02f06f6831aa0c194062d2b468979c3ae94b0bf827"
+      path: "pkg/http"
+      deps: ["html", "schedule", "tls", "tls.io"]
+      caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
+      name: "jsonrpc"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:cb9229022785377d66051cea96c768061b726522b2edb8c54377a18d655b85aa"
+      path: "pkg/jsonrpc"
+    }
+    LockedDep {
+      name: "mcp"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:d6171105c9f840e65074680398f3bc3c23e3b128de9a33ffdaa9d7c4ae728242"
+      path: "pkg/mcp"
+      deps: ["jsonrpc"]
+    }
+    LockedDep {
+      name: "schedule"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:f100f2c5ecd7f5d72a682e2fef1eb601c3da48ea545c9463973704b392633b54"
+      path: "pkg/schedule"
+      caps: [.Clock]
+    }
+    LockedDep {
+      name: "tls"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:e819c8b5ba13c7f8092233cdf04727fa7374ea8a5cf4ad6a2a654943867ce2b1"
+      path: "pkg/tls"
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "tls.io"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:4e404bf6519c07ed4a0746f857b697c0511b27ac3f58b47780401f0741fff9e1"
+      path: "pkg/tls/io"
+      deps: ["tls"]
+      caps: [.Fs, .Net]
+    }
+  ]
+}

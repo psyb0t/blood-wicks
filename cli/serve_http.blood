@@ -1,0 +1,229 @@
+namespace wicks_cli
+
+/// HTML_TYPE is the content type FastAPI sends with its documentation pages.
+priv const HTML_TYPE: str = "text/html; charset=utf-8"
+
+priv const NOT_FOUND_TEXT: str = "Not Found"
+priv const INTERNAL_SERVER_ERROR_TEXT: str = "Internal Server Error"
+priv const METHOD_NOT_ALLOWED_TEXT: str = "Method Not Allowed"
+
+priv const PATH_ROOT: str = "/"
+/// PATH_DOUBLE_ROOT is the one trailing-slash path wickworks does not redirect: Starlette strips
+/// every trailing slash, leaving an empty path that matches no route.
+priv const PATH_DOUBLE_ROOT: str = "//"
+priv const PATH_HEALTH: str = "/health"
+priv const PATH_METADATA: str = "/metadata"
+priv const PATH_OPENAPI: str = "/openapi.json"
+priv const PATH_DOCS: str = "/docs"
+priv const PATH_OAUTH2_REDIRECT: str = "/docs/oauth2-redirect"
+priv const PATH_REDOC: str = "/redoc"
+priv const PATH_MCP: str = "/mcp"
+priv const PATH_MCP_SLASH: str = "/mcp/"
+
+/// ServeRoute is what a path and method lead to. `/mcp` is matched before the router, because
+/// the MCP transport answers every method itself.
+@derive(Copy, Eq, Show)
+priv enum ServeRoute {
+    Compute
+    Health
+    Metadata
+    OpenApi
+    Docs
+    OAuth2Redirect
+    Redoc
+}
+
+/// serve_detail is the `{"detail": ...}` body every REST error carries.
+priv fn serve_detail(status: u16, detail: str) -> aichteeteapee.serbewr.Reply {
+    let w = wicks.JsonWriter.new()
+    w.begin_object()
+    w.key("detail")
+    w.string(detail)
+    w.end_object()
+    aichteeteapee.serbewr.Reply.json(status, w.out)
+}
+
+priv fn serve_html(body: str) -> aichteeteapee.serbewr.Reply {
+    aichteeteapee.serbewr.Reply { status: aichteeteapee.STATUS_OK, content_type: HTML_TYPE, body: body.clone() }
+}
+
+priv fn serve_method_not_allowed(allow: str) -> aichteeteapee.serbewr.Reply {
+    serve_detail(aichteeteapee.STATUS_METHOD_NOT_ALLOWED, METHOD_NOT_ALLOWED_TEXT)
+        .with_header(aichteeteapee.HEADER_ALLOW, allow)
+}
+
+/// serve_redirect is Starlette's trailing-slash redirect: a 307 with a JSON content type and an
+/// empty body.
+priv fn serve_redirect(location: str) -> aichteeteapee.serbewr.Reply {
+    aichteeteapee.serbewr.Reply.json(aichteeteapee.STATUS_TEMPORARY_REDIRECT, "")
+        .with_header(aichteeteapee.HEADER_LOCATION, location)
+}
+
+/// serve_not_found is FastAPI's 404, or Starlette's plain text one under the mounted MCP app.
+priv fn serve_not_found(path: [u8]) -> aichteeteapee.serbewr.Reply {
+    if std.bytes.starts_with(path, PATH_MCP_SLASH) {
+        return aichteeteapee.serbewr.Reply.text(aichteeteapee.STATUS_NOT_FOUND, NOT_FOUND_TEXT)
+    }
+    serve_detail(aichteeteapee.STATUS_NOT_FOUND, NOT_FOUND_TEXT)
+}
+
+priv fn serve_health_json() -> str {
+    let w = wicks.JsonWriter.new()
+    w.begin_object()
+    w.key("ok")
+    w.boolean(true)
+    w.key("version")
+    w.string(wicks.SRV_VERSION)
+    w.end_object()
+    w.out
+}
+
+priv fn serve_insufficient(message: str, available: u64, deficits: Vec<wicks.Deficit>) -> aichteeteapee.serbewr.Reply {
+    let w = wicks.JsonWriter.new()
+    w.begin_object()
+    w.key("detail")
+    w.begin_object()
+    w.key("error")
+    w.string("insufficient_bars")
+    w.key("message")
+    w.string(message)
+    w.key("available")
+    w.integer(available.to_i64())
+    w.key("deficits")
+    w.begin_array()
+    for d in deficits {
+        w.begin_object()
+        w.key("outputKey")
+        w.string(d.key)
+        w.key("type")
+        w.string(d.kind)
+        w.key("required")
+        w.integer(d.required.to_i64())
+        w.key("available")
+        w.integer(d.available.to_i64())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    aichteeteapee.serbewr.Reply.json(aichteeteapee.STATUS_BAD_REQUEST, w.out)
+}
+
+/// serve_server_error is Starlette's answer when the app raises outside its own handlers.
+priv fn serve_server_error() -> aichteeteapee.serbewr.Reply {
+    aichteeteapee.serbewr.Reply.text(aichteeteapee.STATUS_INTERNAL_SERVER_ERROR, INTERNAL_SERVER_ERROR_TEXT)
+}
+
+/// serve_issues is FastAPI's 422 for validation issues, or Starlette's 500 when an echoed input
+/// holds NaN or an infinity, which its JSON encoder refuses.
+priv fn serve_issues(issues: [wicks.SchemaIssue]) -> aichteeteapee.serbewr.Reply {
+    let .Some(body) = wicks.sch_detail_json(issues) else { return serve_server_error() }
+    aichteeteapee.serbewr.Reply.json(aichteeteapee.STATUS_UNPROCESSABLE_CONTENT, body)
+}
+
+/// serve_compute answers `POST /`, checking in wickworks' order: schema (422), bar count (413),
+/// empty bars or indicators (400), then what the indicators themselves need. A body is read as
+/// JSON only with an `application/json` or `application/*+json` content type; otherwise,
+/// missing content type included (FastAPI's strict_content_type), the model gets the raw text.
+priv fn serve_compute(settings: ServeSettings, content_type: str, body: [u8]) -> aichteeteapee.serbewr.Reply {
+    if body.len() == 0 { return serve_issues([wicks.sch_body_missing()]) }
+    if !aichteeteapee.is_json(content_type) {
+        return serve_issues([wicks.sch_body_not_json(std.text.from_utf8_lossy(body))])
+    }
+    let text = std.text.from_utf8_slice(body) catch {
+        std.Malformed { .. } => return serve_detail(aichteeteapee.STATUS_BAD_REQUEST, wicks.PARSE_FAILED_MESSAGE),
+    }
+    let request = wicks.parse_request(text) catch {
+        wicks.RequestError.Issues { issues } => return serve_issues(issues),
+        wicks.RequestError.Unparsable => return serve_detail(aichteeteapee.STATUS_BAD_REQUEST, wicks.PARSE_FAILED_MESSAGE),
+        wicks.RequestError.Unencodable => return serve_server_error(),
+        wicks.RequestError.Schema { message } => return serve_detail(aichteeteapee.STATUS_UNPROCESSABLE_CONTENT, message),
+        wicks.RequestError.Invalid { message } => return serve_detail(aichteeteapee.STATUS_BAD_REQUEST, message),
+    }
+    let count = request.bars.len()
+    if count.to_i64() > settings.max_bars {
+        return serve_detail(
+            aichteeteapee.STATUS_CONTENT_TOO_LARGE,
+            "too many bars: $count > MAX_BARS=${settings.max_bars}",
+        )
+    }
+    if count == 0 { return serve_detail(aichteeteapee.STATUS_BAD_REQUEST, "bars must not be empty") }
+    if request.specs.len() == 0 { return serve_detail(aichteeteapee.STATUS_BAD_REQUEST, "indicators must not be empty") }
+    // wickworks converts the times before its error handling, so this failure is Starlette's.
+    if request.huge_time != "" { return serve_server_error() }
+    let out = wicks.compute(move request, settings.min_bars) catch {
+        wicks.ComputeError.Unknown { message } => return serve_detail(aichteeteapee.STATUS_BAD_REQUEST, message),
+        wicks.ComputeError.Invalid { message } => return serve_detail(aichteeteapee.STATUS_BAD_REQUEST, message),
+        wicks.ComputeError.InsufficientBars { message, available, deficits } => {
+            return serve_insufficient(message, available, deficits)
+        },
+        wicks.ComputeError.Internal { message } => {
+            return serve_detail(aichteeteapee.STATUS_INTERNAL_SERVER_ERROR, wicks.COMPUTE_FAILED_MESSAGE)
+                .with_log_error(message)
+        },
+    }
+    aichteeteapee.serbewr.Reply.json(aichteeteapee.STATUS_OK, out)
+}
+
+/// ServeApp answers REST on `/`, the health, metadata and documentation routes, and MCP on
+/// `/mcp`. It keeps no state between requests.
+priv struct ServeApp {
+    settings: ServeSettings
+    routes: aichteeteapee.serbewr.Router<ServeRoute>
+}
+
+/// serve_app registers wickworks' routes. The documentation pages answer HEAD too, as Starlette
+/// does; the API routes answer only their own method.
+priv fn serve_app(settings: ServeSettings) -> ServeApp {
+    let routes = aichteeteapee.serbewr.Router.new<ServeRoute>()
+    routes.add(PATH_ROOT, [.Post], .Compute)
+    routes.add(PATH_HEALTH, [.Get], .Health)
+    routes.add(PATH_METADATA, [.Get], .Metadata)
+    routes.add(PATH_OPENAPI, [.Get, .Head], .OpenApi)
+    routes.add(PATH_DOCS, [.Get, .Head], .Docs)
+    routes.add(PATH_OAUTH2_REDIRECT, [.Get, .Head], .OAuth2Redirect)
+    routes.add(PATH_REDOC, [.Get, .Head], .Redoc)
+    ServeApp { settings, routes }
+}
+
+priv fn serve_route(settings: ServeSettings, route: ServeRoute, req: aichteeteapee.serbewr.Request, rx: [u8]) -> aichteeteapee.serbewr.Reply {
+    match route {
+        .Compute => serve_compute(settings, req.header_or_empty(rx, aichteeteapee.HEADER_CONTENT_TYPE), req.body(rx)),
+        .Health => aichteeteapee.serbewr.Reply.json(aichteeteapee.STATUS_OK, serve_health_json()),
+        .Metadata => aichteeteapee.serbewr.Reply.json(aichteeteapee.STATUS_OK, wicks.SRV_METADATA_JSON),
+        .OpenApi => aichteeteapee.serbewr.Reply.json(aichteeteapee.STATUS_OK, wicks.SRV_OPENAPI_JSON),
+        .Docs => serve_html(wicks.SRV_DOCS_HTML),
+        .OAuth2Redirect => serve_html(wicks.SRV_OAUTH2_REDIRECT_HTML),
+        .Redoc => serve_html(wicks.SRV_REDOC_HTML),
+    }
+}
+
+impl aichteeteapee.serbewr.Handler for ServeApp {
+    fn handle(mut a: Self, req: aichteeteapee.serbewr.Request, rx: [u8]) -> aichteeteapee.serbewr.Reply {
+        let path = req.path(rx)
+        if std.bytes.eq(path, PATH_MCP) || std.bytes.eq(path, PATH_MCP_SLASH) {
+            let tools = ServeTools { settings: a.settings }
+            return aichteeteapee.emseepee.handle(serve_mcp_info(), mut tools, req, rx)
+        }
+        match a.routes.find(req.method(), path, req.query(rx)) {
+            .Found { route } => serve_route(a.settings, route, req, rx),
+            .MethodNotAllowed { allow } => serve_method_not_allowed(allow),
+            .Redirect { location } => {
+                if std.bytes.eq(path, PATH_DOUBLE_ROOT) { return serve_not_found(path) }
+                serve_redirect(location)
+            },
+            .NotFound => serve_not_found(path),
+        }
+    }
+
+    /// refuse answers a body over the cap before it is read, with the REST error body.
+    fn refuse(mut a: Self, refusal: aichteeteapee.serbewr.Refusal) -> aichteeteapee.serbewr.Reply {
+        match refusal {
+            .BodyTooLarge { limit } => serve_detail(
+                aichteeteapee.STATUS_CONTENT_TOO_LARGE,
+                "request body too large: the limit is $limit bytes",
+            ),
+            .Unauthorized { .. } => refusal.reply(),
+        }
+    }
+}

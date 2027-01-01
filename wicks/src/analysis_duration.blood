@@ -1,0 +1,93 @@
+namespace wicks
+
+/// AN_MAX_OFFSET_SECONDS bounds a session offset so that shifted bar times cannot overflow.
+priv const AN_MAX_OFFSET_SECONDS: i64 = 1_000_000_000_000
+
+/// an_offset_seconds is wickworks' `parse_duration` on a session offset parameter: a number is
+/// truncated toward zero, a string is a signed second count or a run of `<number><h|m|s>` parts,
+/// and null is zero.
+pub fn an_offset_seconds(v: std.json.Value) -> i64 {
+    if v.as_bool() is .Some(flag) { return if flag { 1 } else { 0 } }
+    if v.as_str() is .Some(text) { return an_parse_duration(text) }
+    if v.as_f64() is .Some(x) { return an_clamp_offset(x.to_i64()) }
+    0
+}
+
+priv fn an_clamp_offset(x: i64) -> i64 {
+    std.num.clamp(x, -AN_MAX_OFFSET_SECONDS, AN_MAX_OFFSET_SECONDS)
+}
+
+priv fn an_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn an_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// AnNumber is a run of digits read from `at`: its value and the position after it.
+@derive(Copy)
+priv struct AnNumber {
+    value: i64
+    end: u64
+}
+
+/// an_digits reads digits from `at`; with `underscores` a single `_` may separate two of them,
+/// as Python's `int` allows.
+priv fn an_digits(s: [u8], at: u64, underscores: bool) -> AnNumber {
+    let value: i64 = 0
+    let i = at
+    while i < s.len() {
+        if underscores && s[i] == '_' && i > at && i + 1 < s.len() && an_digit(s[i + 1]) { i += 1 }
+        if !an_digit(s[i]) { break }
+        value = std.num.min(value * 10 + (s[i] - '0').to_i64(), AN_MAX_OFFSET_SECONDS)
+        i += 1
+    }
+    AnNumber { value, end: i }
+}
+
+/// an_parse_duration reads "6h32m11s", "-5h", "30m" or "3600". Validation has already refused
+/// text that is none of these, which reads as zero here.
+pub fn an_parse_duration(text: str) -> i64 {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return 0 }
+    let sign: i64 = 1
+    let body = trimmed.clone()
+    let head: [u8] = trimmed
+    if head[0] == '+' || head[0] == '-' {
+        if head[0] == '-' { sign = -1 }
+        body = trimmed[1..trimmed.len()].trim().clone()
+    }
+    let s: [u8] = body
+    if s.len() == 0 { return 0 }
+
+    let first: u64 = if s[0] == '+' || s[0] == '-' { 1 } else { 0 }
+    let whole = an_digits(s, first, true)
+    if whole.end == s.len() && whole.end > first {
+        let inner: i64 = if s[0] == '-' { -1 } else { 1 }
+        return sign * inner * whole.value
+    }
+
+    let total: i64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let number = an_digits(s, at, false)
+        if number.end == at { return 0 }
+        let unit = number.end
+        while unit < s.len() && an_space(s[unit]) { unit += 1 }
+        if unit >= s.len() { return 0 }
+        let scale: i64 = match s[unit] {
+            'h' | 'H' => 3600,
+            'm' | 'M' => 60,
+            's' | 'S' => 1,
+            _ => return 0,
+        }
+        total = an_clamp_offset(total + std.num.min(number.value, AN_MAX_OFFSET_SECONDS / scale) * scale)
+        at = unit + 1
+    }
+    sign * total
+}
+
+test "an_parse_duration reads Go-style durations" {
+    assert an_parse_duration("6h32m11s") == 23531
+    assert an_parse_duration("-1h30m") == -5400
+    assert an_parse_duration("3600") == 3600
+    assert an_parse_duration("-5 h") == -18000
+    assert an_parse_duration("") == 0
+}

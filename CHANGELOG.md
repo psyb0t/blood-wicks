@@ -1,0 +1,26 @@
+# Changelog
+
+## v0.1.0 (2027-01-01)
+
+First release. A port of wickworks v0.9.0 to Blood.
+
+### Added
+
+- The 67 wickworks indicator types: 50 series indicators, the Smart Money Concepts outputs and the last-bar summaries, with the same parameters, defaults and error messages.
+- HTTP API (`POST /`, `GET /health`, `GET /metadata`) and a stateless MCP server at `/mcp` with the `health`, `list_indicators`, `metadata` and `compute` tools.
+- `wicks compute` for one computation from a JSON request or a CSV of bars, and `wicks healthcheck`.
+- The `wicks` Blood library package.
+- Distroless Docker image `psyb0t/blood-wicks`, running as an unprivileged user.
+- Parity checks against wickworks for outputs, refused requests and the server.
+- The server and the MCP transport run on blood-aichteeteapee, the Blood HTTP server library. A failed computation's reason is written to the request log line as `error`; the response still says only `indicator computation failed`.
+- Documentation site, agent skill and MCP Registry entry.
+- The `@psyb0t/blood-wicks` OpenClaw plugin, a bridge for agents that only start local stdio MCP servers, published to ClawHub. Claude Code and Codex plugin manifests install the skill.
+
+### Differences from wickworks
+
+- Request bodies are limited to `MAX_BARS × 512 + 1048576` bytes.
+- `/health` and `/openapi.json` report blood-wicks' version.
+- The `GET /mcp` event stream sends no keep-alive comments.
+- A bar `time` from 2^63 to 2^64 - 1 gets 500, where wickworks wraps it to a negative time and answers.
+- An unpaired UTF-16 surrogate escape in a string the answer never writes back gets 500, where wickworks reads it.
+- The request log's `duration_ms` is the time of the server loop turn that answered the request.

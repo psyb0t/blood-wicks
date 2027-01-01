@@ -1,0 +1,6 @@
+Package {
+    name: "wicks"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+}

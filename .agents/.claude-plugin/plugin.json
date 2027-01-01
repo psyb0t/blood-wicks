@@ -1,0 +1,30 @@
+{
+  "name": "blood-wicks",
+  "description": "Technical indicators and Smart Money Concepts objects from OHLCV candlestick bars, served over REST and MCP by a self-hosted blood-wicks server.",
+  "author": { "name": "psyb0t", "url": "https://github.com/psyb0t" },
+  "homepage": "https://github.com/psyb0t/blood-wicks",
+  "license": "WTFPL",
+  "keywords": [
+    "technical-analysis",
+    "technical-indicators",
+    "smart-money-concepts",
+    "ohlc",
+    "candlestick",
+    "trading",
+    "mcp"
+  ],
+  "userConfig": {
+    "blood_wicks_url": {
+      "type": "string",
+      "title": "blood-wicks URL",
+      "description": "Base URL of your running blood-wicks server (BLOOD_WICKS_URL), such as http://localhost:8000. blood-wicks is self-hosted: you run the container yourself.",
+      "required": true
+    },
+    "blood_wicks_token": {
+      "type": "string",
+      "title": "blood-wicks bearer token",
+      "description": "Bearer token (BLOOD_WICKS_TOKEN) for a reverse proxy in front of blood-wicks, only if that proxy requires one. blood-wicks itself has no authentication.",
+      "sensitive": true
+    }
+  }
+}

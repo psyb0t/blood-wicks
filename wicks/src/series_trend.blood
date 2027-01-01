@@ -1,0 +1,107 @@
+namespace wicks
+
+priv const SER_DIRECTIONAL_SCALE: f64 = 100.0
+/// The percent scale of `natr`.
+priv const SER_NATR_SCALE: f64 = 100.0
+priv const SER_DONCHIAN_MIDDLE: f64 = 0.5
+/// Bollinger bands use the population deviation.
+priv const SER_BOLLINGER_DDOF: u64 = 0
+
+/// SerAdx is the three lines of `adx`.
+pub struct SerAdx {
+    pub adx: Vec<f64>,
+    pub plus: Vec<f64>,
+    pub minus: Vec<f64>,
+}
+
+/// SerBands is an upper, middle and lower line.
+pub struct SerBands {
+    pub upper: Vec<f64>,
+    pub middle: Vec<f64>,
+    pub lower: Vec<f64>,
+}
+
+/// ser_true_range is pandas-ta's `true_range` with `prenan`: no value on bar 0, and epsilon on
+/// every high - low when any of them is zero.
+priv fn ser_true_range(b: Bars) -> Vec<f64> {
+    let n = b.len()
+    let out = ser_non_zero_range(b.high, b.low)
+    if n == 0 { return out }
+    out[0] = NA
+    for i in 1..n {
+        let previous = b.close[i - 1]
+        let gap = std.f64.max(std.f64.abs(b.high[i] - previous), std.f64.abs(previous - b.low[i]))
+        out[i] = std.f64.max(std.f64.abs(out[i]), gap)
+    }
+    out
+}
+
+/// ser_movement keeps a directional move that beats the opposite one, as pandas-ta does:
+/// anything else, and a move below machine epsilon, counts as zero.
+priv fn ser_movement(step: f64, opposite: f64) -> f64 {
+    if step > opposite && step >= std.f64.EPSILON { step } else { 0.0 }
+}
+
+/// adx is pandas-ta's `adx`: the directional indicators over an `atr` that skips bar 0, and
+/// the `rma` of their normalized difference.
+pub fn adx(b: Bars, length: u64) -> SerAdx {
+    let n = b.len()
+    let plus = missing(n)
+    let minus = missing(n)
+    if length == 0 || n <= length { return SerAdx { adx: missing(n), plus, minus } }
+    let tr = ser_true_range(b)
+    let average_range = ser_rma(ser_presma(tr, length), length)
+    let up_moves = missing(n)
+    let down_moves = missing(n)
+    for i in 1..n {
+        let up = b.high[i] - b.high[i - 1]
+        let down = b.low[i - 1] - b.low[i]
+        up_moves[i] = ser_movement(up, down)
+        down_moves[i] = ser_movement(down, up)
+    }
+    let up_average = ser_rma(up_moves, length)
+    let down_average = ser_rma(down_moves, length)
+    let dx = missing(n)
+    for i in 0..n {
+        let scale = SER_DIRECTIONAL_SCALE / average_range[i]
+        plus[i] = scale * up_average[i]
+        minus[i] = scale * down_average[i]
+        dx[i] = SER_DIRECTIONAL_SCALE * std.f64.abs(plus[i] - minus[i]) / (plus[i] + minus[i])
+    }
+    SerAdx { adx: ser_rma(dx, length), plus, minus }
+}
+
+/// bbands is pandas-ta's `bbands` with `ddof=0`: the SMA, and `width` population standard
+/// deviations either side of it.
+pub fn bbands(close: [f64], length: u64, width: f64) -> SerBands {
+    let n = close.len()
+    let middle = ser_convolve_mean(close, length)
+    let variance = ser_rolling_var(close, length, SER_BOLLINGER_DDOF)
+    let upper = missing(n)
+    let lower = missing(n)
+    for i in 0..n {
+        let spread = width * std.f64.sqrt(variance[i])
+        upper[i] = middle[i] + spread
+        lower[i] = middle[i] - spread
+    }
+    SerBands { upper, middle, lower }
+}
+
+/// donchian is pandas-ta's `donchian`: the highest high, the lowest low and their midpoint.
+pub fn donchian(b: Bars, length: u64) -> SerBands {
+    let n = b.len()
+    let upper = ser_rolling_max(b.high, length)
+    let lower = ser_rolling_min(b.low, length)
+    let middle = missing(n)
+    for i in 0..n { middle[i] = SER_DONCHIAN_MIDDLE * (lower[i] + upper[i]) }
+    SerBands { upper, middle, lower }
+}
+
+/// natr is wickworks' own: 100 * atr / close, with the same smoothing as `atr`.
+pub fn natr(b: Bars, length: u64) -> Vec<f64> {
+    let n = b.len()
+    let range = atr(b, length)
+    let out = missing(n)
+    for i in 0..n { out[i] = SER_NATR_SCALE * range[i] / b.close[i] }
+    out
+}

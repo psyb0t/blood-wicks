@@ -1,0 +1,80 @@
+FROM ghcr.io/astral-sh/uv:0.11.26@sha256:3d868e555f8f1dbc324afa005066cd11e1053fc4743b9808ca8025283e65efa5 AS uv
+
+FROM node:24.21.0-trixie-slim@sha256:173f125896c3b47ddf056734c7ea789d04595a6a08769a8f78e0df642781fb66 AS node
+
+# The Python wickworks' own image runs: its json module's messages are part of the 422 bodies the
+# parity checks compare, and they change between Python versions.
+FROM python:3.12-slim-bookworm@sha256:d193c6f51a7dbd10395d6328de3a7edb0516fb0608ca138036576f574c3e07d2 AS python
+
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS tools
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates clang curl git libc6-dev python3 python3-venv shellcheck shfmt \
+ && rm -rf /var/lib/apt/lists/*
+
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+        amd64) arch=x86_64; sum=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;; \
+        arm64) arch=arm64; sum=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce ;; \
+        *) echo "unsupported architecture $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    archive="blood-0.0.28-linux-$arch.tar.gz"; \
+    cd /tmp; \
+    curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.28/$archive" -o "$archive"; \
+    printf '%s  %s\n' "$sum" "$archive" | sha256sum --check; \
+    mkdir -p /opt/blood; \
+    tar -xzf "$archive" -C /opt/blood --no-same-owner; \
+    rm "$archive"
+
+RUN set -eu; \
+    test "$TARGETARCH" = amd64 || exit 0; \
+    cd /tmp; \
+    curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o gitleaks.tar.gz; \
+    curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o actionlint.tar.gz; \
+    printf '%s  %s\n' \
+        551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb gitleaks.tar.gz \
+        8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 actionlint.tar.gz | sha256sum --check; \
+    tar -xzf gitleaks.tar.gz -C /usr/local/bin --no-same-owner gitleaks; \
+    tar -xzf actionlint.tar.gz -C /usr/local/bin --no-same-owner actionlint; \
+    rm gitleaks.tar.gz actionlint.tar.gz
+
+COPY --from=python /usr/local/ /usr/local/
+RUN ldconfig && /usr/local/bin/python3.12 --version
+
+COPY --from=uv /uv /usr/local/bin/uv
+ENV PATH="/opt/blood:${PATH}" UV_PYTHON_DOWNLOADS=never
+WORKDIR /work
+USER 1000:1000
+
+FROM tools AS dev
+USER root
+WORKDIR /opt/test-deps
+COPY pyproject.toml uv.lock ./
+# wickworks is the parity reference. pandas-ta and smartmoneyconcepts have conflicting transitive
+# pins, so wickworks' own images install them without resolution; this does the same.
+RUN UV_PROJECT_ENVIRONMENT=/opt/test-venv uv sync --frozen --no-install-project \
+      --python /usr/local/bin/python3.12 \
+ && uv pip install --python /opt/test-venv/bin/python --no-deps \
+      pandas-ta==0.4.71b0 smartmoneyconcepts==0.0.26
+ENV PATH="/opt/test-venv/bin:${PATH}" BLOOD_PKG_CACHE=/opt/blood-pkgs
+WORKDIR /opt/blood-deps
+COPY workspace.blood package.lock ./
+COPY wicks/package.blood wicks/
+COPY cli/package.blood cli/
+RUN blood pkg fetch && chmod -R a+rX "$BLOOD_PKG_CACHE"
+WORKDIR /work
+USER 1000:1000
+
+FROM node AS docs
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 \
+ && rm -rf /var/lib/apt/lists/* \
+ && corepack enable
+ENV COREPACK_HOME=/opt/corepack COREPACK_ENABLE_AUTO_PIN=0
+WORKDIR /opt/docs-deps
+COPY website/package.json website/pnpm-lock.yaml website/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile --ignore-scripts
+WORKDIR /work
+USER node

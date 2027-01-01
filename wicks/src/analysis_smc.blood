@@ -1,0 +1,155 @@
+namespace wicks
+
+priv const AN_OB_LIMIT: u64 = 40
+priv const AN_FVG_LIMIT: u64 = 15
+priv const AN_TRAILING_BARS: u64 = 50
+priv const AN_TRAILING_LIMIT: u64 = 10
+priv const AN_OB_TOUCH_SETTLE_BARS: u64 = 5
+priv const AN_RECENT_BARS: u64 = 20
+
+/// AnData is the result of wickworks' `smc.analyze`. The `*_view` lists index into the history
+/// lists. `stub` marks the empty result wickworks returns for a non-positive close.
+pub struct AnData {
+    pub stub: bool
+    pub price: f64
+    pub columns: AnColumns
+    pub blocks: Vec<AnBlock>
+    pub block_view: Vec<u64>
+    pub touches: Vec<u64>
+    pub gaps: Vec<AnGap>
+    pub gap_view: Vec<u64>
+    pub breaks: Vec<AnBreak>
+    pub break_view: Vec<u64>
+    pub swings: Vec<AnSwing>
+    pub swing_view: Vec<u64>
+    pub sr: Vec<AnLevel>
+    pub high: f64
+    pub low: f64
+    pub period_high: f64
+    pub period_low: f64
+}
+
+/// AnRank is a history entry's position in a snapshot view ordered by distance.
+@derive(Copy)
+priv struct AnRank {
+    distance: f64
+    index: u64
+}
+
+priv fn an_by_distance(mut ranks: Vec<AnRank>, limit: u64) -> Vec<u64> {
+    ranks.sort_by { (a: AnRank, b: AnRank) -> std.Ordering =>
+        an_compare(a.distance, b.distance).then(a.index.cmp(b.index))
+    }
+    let out: Vec<u64> = []
+    for r in ranks {
+        if out.len() >= limit { break }
+        out.push(r.index)
+    }
+    out
+}
+
+priv fn an_compare(a: f64, b: f64) -> std.Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+/// an_newest keeps the last AN_TRAILING_LIMIT of the indices.
+priv fn an_newest(all: Vec<u64>) -> Vec<u64> {
+    let n = all.len()
+    let from = if n > AN_TRAILING_LIMIT { n - AN_TRAILING_LIMIT } else { 0 }
+    let out: Vec<u64> = []
+    for i in from..n { out.push(all[i]) }
+    out
+}
+
+/// an_analyze is wickworks' `add_all` followed by `smc.analyze`.
+pub fn an_analyze(b: Bars) -> AnData {
+    let n = b.len()
+    let data = AnData {
+        stub: true, price: 0.0, columns: an_columns(b), blocks: [], block_view: [], touches: [],
+        gaps: [], gap_view: [], breaks: [], break_view: [], swings: [], swing_view: [], sr: [],
+        high: NA, low: NA, period_high: NA, period_low: NA,
+    }
+    if n == 0 { return data }
+    let price = b.close[n - 1]
+    if std.f64.is_finite(price) { data.price = price }
+    if !(price > 0.0) || !std.f64.is_finite(price) { return data }
+    data.stub = false
+    let trailing_from = if n > AN_TRAILING_BARS { n - AN_TRAILING_BARS } else { 0 }
+
+    let detected = an_detect_swings(b.high, b.low, AN_SWING_LENGTH)
+    an_fill_blocks(b, detected.changes, price, mut data)
+    an_fill_gaps(b, price, mut data)
+
+    data.breaks = an_detect_breaks(b.close, detected.changes)
+    let recent_breaks: Vec<u64> = []
+    for i in 0..data.breaks.len() {
+        data.breaks[i].level = an_round(data.breaks[i].level, 6)
+        if data.breaks[i].confirmed >= trailing_from { recent_breaks.push(i) }
+    }
+    data.break_view = an_newest(recent_breaks)
+
+    let recent_swings: Vec<u64> = []
+    for i in 0..detected.swings.len() {
+        data.swings.push(detected.swings[i])
+        if detected.swings[i].idx >= trailing_from { recent_swings.push(i) }
+    }
+    data.swing_view = an_newest(recent_swings)
+
+    let atr = if is_na(data.columns.atr) { 0.0 } else { data.columns.atr }
+    data.sr = an_sr_levels(b, price, atr)
+
+    let recent_from = if n > AN_RECENT_BARS { n - AN_RECENT_BARS } else { 0 }
+    data.high = an_highest(b.high, recent_from, n)
+    data.low = an_lowest(b.low, recent_from, n)
+    data.period_high = an_highest(b.high, 0, n)
+    data.period_low = an_lowest(b.low, 0, n)
+    data
+}
+
+/// an_fill_blocks detects order blocks and adds their distance from price, their touch events
+/// (1-based offsets where a run of bars entering the block began) and the nearest-first view.
+priv fn an_fill_blocks(b: Bars, changes: [AnChange], price: f64, mut data: AnData) {
+    let n = b.len()
+    data.blocks = an_detect_order_blocks(b, changes)
+    let ranks: Vec<AnRank> = []
+    for k in 0..data.blocks.len() {
+        let top = data.blocks[k].top
+        let bottom = data.blocks[k].bottom
+        let origin = data.blocks[k].idx
+        let gap = if data.blocks[k].kind == 1 { price - top } else { bottom - price }
+        let distance = an_round(gap / price * 100.0, 3)
+        let start = data.touches.len()
+        let count: u64 = 0
+        let was_inside = false
+        for i in origin + 1..n {
+            let inside = b.low[i] <= top && b.high[i] >= bottom
+            if inside && !was_inside {
+                let offset = i - origin
+                data.touches.push(offset)
+                if offset > AN_OB_TOUCH_SETTLE_BARS { count += 1 }
+            }
+            was_inside = inside
+        }
+        data.blocks[k].distance = distance
+        data.blocks[k].touch_start = start
+        data.blocks[k].touch_len = data.touches.len() - start
+        data.blocks[k].touch_count = count
+        ranks.push(AnRank { distance: std.f64.abs(distance), index: k })
+    }
+    data.block_view = an_by_distance(mut ranks, AN_OB_LIMIT)
+}
+
+priv fn an_fill_gaps(b: Bars, price: f64, mut data: AnData) {
+    data.gaps = an_detect_fvgs(b)
+    let ranks: Vec<AnRank> = []
+    for k in 0..data.gaps.len() {
+        let mid = (data.gaps[k].top + data.gaps[k].bottom) / 2.0
+        data.gaps[k].distance = an_round(std.f64.abs(price - mid) / price * 100.0, 3)
+        if data.gaps[k].mitigated == AN_NONE {
+            ranks.push(AnRank { distance: data.gaps[k].distance, index: k })
+        }
+    }
+    data.gap_view = an_by_distance(mut ranks, AN_FVG_LIMIT)
+}

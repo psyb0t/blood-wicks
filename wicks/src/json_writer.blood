@@ -1,0 +1,161 @@
+namespace wicks
+
+/// JsonWriter builds a compact JSON document in one string. Non-finite numbers are written as
+/// `null`, so NaN and infinity never reach the wire.
+pub struct JsonWriter {
+    pub out: str
+    priv need_comma: Vec<bool>
+}
+
+/// JsonWriter.new returns an empty writer.
+pub fn JsonWriter.new() -> JsonWriter {
+    JsonWriter { out: "", need_comma: [false] }
+}
+
+priv fn JsonWriter.separate(mut w: JsonWriter) {
+    let last = w.need_comma.len() - 1
+    if w.need_comma[last] { w.out.push(",") }
+    w.need_comma[last] = true
+}
+
+/// JsonWriter.begin_object opens an object as the next value.
+pub fn JsonWriter.begin_object(mut w: JsonWriter) {
+    w.separate()
+    w.out.push("{")
+    w.need_comma.push(false)
+}
+
+/// JsonWriter.end_object closes the innermost object.
+pub fn JsonWriter.end_object(mut w: JsonWriter) {
+    w.need_comma.pop() ?? false
+    w.out.push("}")
+}
+
+/// JsonWriter.begin_array opens an array as the next value.
+pub fn JsonWriter.begin_array(mut w: JsonWriter) {
+    w.separate()
+    w.out.push("[")
+    w.need_comma.push(false)
+}
+
+/// JsonWriter.end_array closes the innermost array.
+pub fn JsonWriter.end_array(mut w: JsonWriter) {
+    w.need_comma.pop() ?? false
+    w.out.push("]")
+}
+
+/// JsonWriter.key writes an object key; the next call writes its value.
+pub fn JsonWriter.key(mut w: JsonWriter, name: str) {
+    w.separate()
+    push_quoted(mut w.out, name)
+    w.out.push(":")
+    let last = w.need_comma.len() - 1
+    w.need_comma[last] = false
+}
+
+/// JsonWriter.number writes a number, or null when it is NaN or infinite.
+pub fn JsonWriter.number(mut w: JsonWriter, x: f64) {
+    w.separate()
+    push_number(mut w.out, x)
+}
+
+/// JsonWriter.integer writes a signed integer.
+pub fn JsonWriter.integer(mut w: JsonWriter, x: i64) {
+    w.separate()
+    std.text.push_i64(mut w.out, x)
+}
+
+/// JsonWriter.boolean writes true or false.
+pub fn JsonWriter.boolean(mut w: JsonWriter, x: bool) {
+    w.separate()
+    w.out.push(if x { "true" } else { "false" })
+}
+
+/// JsonWriter.null writes null.
+pub fn JsonWriter.null(mut w: JsonWriter) {
+    w.separate()
+    w.out.push("null")
+}
+
+/// JsonWriter.string writes a quoted, escaped string.
+pub fn JsonWriter.string(mut w: JsonWriter, s: str) {
+    w.separate()
+    push_quoted(mut w.out, s)
+}
+
+/// JsonWriter.raw writes text that is already valid JSON as the next value.
+pub fn JsonWriter.raw(mut w: JsonWriter, json: str) {
+    w.separate()
+    w.out.push(json)
+}
+
+/// JsonWriter.series writes an array of numbers, null for every NaN or infinite value.
+pub fn JsonWriter.series(mut w: JsonWriter, x: [f64]) {
+    w.separate()
+    w.out.push("[")
+    for i in 0..x.len() {
+        if i > 0 { w.out.push(",") }
+        push_number(mut w.out, x[i])
+    }
+    w.out.push("]")
+}
+
+/// push_number appends `x` in the shortest form that reads back to the same f64, or null.
+pub fn push_number(mut s: str, x: f64) {
+    if !std.f64.is_finite(x) {
+        s.push("null")
+        return
+    }
+    if x == std.f64.trunc(x) && std.f64.abs(x) < 1.0e15 {
+        std.text.push_i64(mut s, x.to_i64())
+        s.push(".0")
+        return
+    }
+    std.text.push_f64_shortest(mut s, x)
+}
+
+priv const HEX: str = "0123456789abcdef"
+
+/// push_quoted appends `text` as a JSON string with the escapes RFC 8259 requires.
+pub fn push_quoted(mut s: str, text: str) {
+    s.push("\"")
+    let bytes: [u8] = text
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b != '"' && b != '\\' && b >= 0x20 { continue }
+        if i > start { s.push(text[start..i]) }
+        if b == '"' {
+            s.push("\\\"")
+        } else if b == '\\' {
+            s.push("\\\\")
+        } else if b == '\n' {
+            s.push("\\n")
+        } else if b == '\r' {
+            s.push("\\r")
+        } else if b == '\t' {
+            s.push("\\t")
+        } else {
+            s.push("\\u00")
+            s.push(HEX[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
+            s.push(HEX[(b & 15).to_u64()..(b & 15).to_u64() + 1])
+        }
+        start = i + 1
+    }
+    if start < bytes.len() { s.push(text[start..bytes.len()]) }
+    s.push("\"")
+}
+
+test "writer nests objects and arrays with commas" {
+    let w = JsonWriter.new()
+    w.begin_object()
+    w.key("a")
+    w.series([1.5, std.f64.NAN, 2.0])
+    w.key("b")
+    w.begin_array()
+    w.integer(3)
+    w.string("x\"y")
+    w.end_array()
+    w.end_object()
+    assert w.out == "{\"a\":[1.5,null,2.0],\"b\":[3,\"x\\\"y\"]}"
+}

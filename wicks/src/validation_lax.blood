@@ -1,0 +1,154 @@
+namespace wicks
+
+// Pydantic's lax number reading for bar fields: booleans and numeric strings are numbers.
+
+/// ValIntText is an integer pydantic read from a string: its sign and its digits, with no
+/// leading zeros.
+priv struct ValIntText {
+    negative: bool
+    digits: str
+}
+
+/// val_parse_int reads a string the way pydantic reads it into an int. None when it is not an
+/// integer or does not fit in an i64.
+priv fn val_parse_int(text: str) -> Option<i64> {
+    let parsed = val_int_text(text)?
+    let magnitude = std.num.parse_i64(parsed.digits) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(if parsed.negative { 0 - magnitude } else { magnitude })
+}
+
+/// val_int_text reads a string the way pydantic reads it into an int, of any size. None when it
+/// is not an integer.
+priv fn val_int_text(text: str) -> Option<ValIntText> {
+    let s = val_strip(text, false)
+    if s.starts_with("+") {
+        let rest: str = s[1..s.len()].clone()
+        if rest.starts_with("-") { return .None }
+        s = rest
+    }
+    let negative = s.starts_with("-")
+    if negative {
+        let rest: str = s[1..s.len()].clone()
+        s = rest
+    }
+    if s.starts_with("0") {
+        let at: u64 = 1
+        while at < s.len() && (s.byte(at) == '0' || s.byte(at) == '_') { at += 1 }
+        let from = if at == s.len() {
+            at - 1
+        } else if s.byte(at) == '.' {
+            at - 1
+        } else {
+            at
+        }
+        let rest: str = s[from..s.len()].clone()
+        s = rest
+    }
+    if s.contains(".") {
+        let parts = s.split(".")
+        if parts.len() != 2 || parts[1].is_empty() { return .None }
+        for i in 0..parts[1].len() {
+            if parts[1].byte(i) != '0' { return .None }
+        }
+        let head = parts[0].clone()
+        s = head
+    }
+    if s.starts_with("_") || s.ends_with("_") || s.contains("__") { return .None }
+    s = s.replace("_", "")
+    if !negative && s.starts_with("-") {
+        let rest: str = s[1..s.len()].clone()
+        if rest.len() > 1 && rest.starts_with("0") { return .None }
+        negative = true
+        s = rest
+    }
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' { return .None }
+    }
+    let first_digit: u64 = 0
+    while first_digit + 1 < s.len() && s.byte(first_digit) == '0' { first_digit += 1 }
+    let digits: str = s[first_digit..s.len()].clone()
+    .Some(ValIntText { negative: negative && digits != "0", digits })
+}
+
+priv fn val_skip_digits(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' { at += 1 }
+    at
+}
+
+/// val_is_float_literal reports whether `s` is a finite decimal number: an optional sign,
+/// digits with an optional point, and an optional exponent.
+priv fn val_is_float_literal(s: str) -> bool {
+    let at: u64 = if s.starts_with("+") || s.starts_with("-") { 1 } else { 0 }
+    let whole_end = val_skip_digits(s, at)
+    let digits = whole_end - at
+    at = whole_end
+    if at < s.len() && s.byte(at) == '.' {
+        let fraction_end = val_skip_digits(s, at + 1)
+        digits += fraction_end - at - 1
+        at = fraction_end
+    }
+    if digits == 0 { return false }
+    if at < s.len() && (s.byte(at) == 'e' || s.byte(at) == 'E') {
+        at += 1
+        if at < s.len() && (s.byte(at) == '+' || s.byte(at) == '-') { at += 1 }
+        let exponent_end = val_skip_digits(s, at)
+        if exponent_end == at { return false }
+        at = exponent_end
+    }
+    at == s.len()
+}
+
+/// val_parse_float reads a string the way pydantic reads it into a float. None when it is not a
+/// number. "inf" and "nan" are None too: no bar field accepts them.
+priv fn val_parse_float(text: str) -> Option<f64> {
+    let s = val_strip(text, false)
+    if !val_is_float_literal(s) {
+        // pydantic retries without underscores on the untrimmed string.
+        if !text.contains("_") || text.starts_with("_") || text.ends_with("_") || text.contains("__") {
+            return .None
+        }
+        s = text.replace("_", "")
+        if !val_is_float_literal(s) { return .None }
+    }
+    let x = std.num.parse_f64(s) catch { std.Malformed { .. } => return .None }
+    .Some(x)
+}
+
+/// val_lax_int is pydantic's int field: a whole number, a bool or an integer string.
+priv fn val_lax_int(v: std.json.Value) -> Option<i64> {
+    if v.as_bool() is .Some(b) { return .Some(if b { 1 } else { 0 }) }
+    if v.as_str() is .Some(s) { return val_parse_int(s) }
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    if val_is_int_literal(std.json.Value.encode(v)) { return .None }
+    let .Some(x) = v.as_f64() else { return .None }
+    // 2^63: the first value an i64 cannot hold.
+    if x != std.f64.trunc(x) || std.f64.abs(x) >= 9223372036854775808.0 { return .None }
+    .Some(x.to_i64())
+}
+
+/// val_lax_float is pydantic's float field: a number, a bool or a numeric string.
+priv fn val_lax_float(v: std.json.Value) -> Option<f64> {
+    if v.as_bool() is .Some(b) { return .Some(if b { 1.0 } else { 0.0 }) }
+    if v.as_str() is .Some(s) { return val_parse_float(s) }
+    v.as_f64()
+}
+
+test "integer strings read as pydantic reads them" {
+    assert (val_parse_int(" +1_0.00 ") ?? 0i64) == 10
+    assert (val_parse_int("0-1") ?? 0i64) == -1
+    assert val_parse_int("1.5") is .None
+    assert val_parse_int("1e0") is .None
+    assert val_parse_int("1__0") is .None
+}
+
+test "float strings read as pydantic reads them" {
+    assert (val_parse_float(" 1. ") ?? 0.0f64) == 1.0
+    assert (val_parse_float("1_.5") ?? 0.0f64) == 1.5
+    assert val_parse_float(" 0_1") is .None
+    assert val_parse_float("nan") is .None
+}

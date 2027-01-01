@@ -1,0 +1,31 @@
+services:
+  wicks:
+    image: psyb0t/blood-wicks:latest
+    init: true
+    restart: unless-stopped
+    ports:
+      # No authentication: keep it on loopback and put a reverse proxy with auth in front.
+      - "127.0.0.1:8000:8000"
+    environment:
+      LOG_LEVEL: INFO
+      MAX_BARS: "5000"
+      MIN_BARS: "50"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/wicks", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 30s

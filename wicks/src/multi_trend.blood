@@ -1,0 +1,273 @@
+namespace wicks
+
+// PyneCore's tolerance for Pine's float comparisons.
+priv const MO_PINE_EPSILON: f64 = 1.0e-10
+
+priv const MO_AROON_SCALAR: f64 = 100.0
+
+// wickworks passes its `multiplier` to pandas-ta under a name pandas-ta does not read, so the
+// Chandelier Exit always uses pandas-ta's default.
+priv const MO_CHANDELIER_MULTIPLIER: f64 = 2.0
+
+/// mo_pine_atr is Pine's `ta.atr`: the mean of the first `length` true ranges, then Wilder's
+/// recursion. No epsilon on flat bars.
+priv fn mo_pine_atr(b: Bars, length: u64) -> Vec<f64> {
+    let n = b.len()
+    let atr = missing(n)
+    if n < length { return atr }
+    let ranges = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let range = b.high[i] - b.low[i]
+        if i > 0 {
+            let previous = b.close[i - 1]
+            range = std.f64.max(
+                range,
+                std.f64.max(std.f64.abs(b.high[i] - previous), std.f64.abs(previous - b.low[i])),
+            )
+        }
+        ranges.push(range)
+    }
+    atr[length - 1] = mo_pairwise_sum(ranges.view_of()[0..length]) / length.to_f64()
+    let size = length.to_f64()
+    for i in length..n { atr[i] = (atr[i - 1] * (size - 1.0) + ranges[i]) / size }
+    atr
+}
+
+/// supertrend is TradingView's Supertrend, as wickworks' pine.py computes it.
+priv fn supertrend(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let length = param_u64(params, ["length"], 10)
+    let multiplier = param_f64(params, ["multiplier"], 3.0)
+    let n = b.len()
+    let atr = mo_pine_atr(b, length)
+    let value = missing(n)
+    let direction = missing(n)
+    let up = missing(n)
+    let down = missing(n)
+    let started = false
+    let previous_lower = NA
+    let previous_upper = NA
+    let previous_line = NA
+    for i in 1..n {
+        if is_na(atr[i]) { continue }
+        let middle = (b.high[i] + b.low[i]) * 0.5
+        let upper = middle + multiplier * atr[i]
+        let lower = middle - multiplier * atr[i]
+        let is_down = true
+        if started {
+            let previous_close = b.close[i - 1]
+            if !(lower > previous_lower || previous_close < previous_lower) {
+                lower = previous_lower
+            }
+            if !(upper < previous_upper || previous_close > previous_upper) {
+                upper = previous_upper
+            }
+            // The trend is down exactly when the last line was the upper band.
+            if previous_line == previous_upper {
+                is_down = !(b.close[i] > upper)
+            } else {
+                is_down = b.close[i] < lower
+            }
+        }
+        let line = if is_down { upper } else { lower }
+        if is_down { down[i] = line } else { up[i] = line }
+        value[i] = line
+        direction[i] = if is_down { -1.0 } else { 1.0 }
+        started = true
+        previous_lower = lower
+        previous_upper = upper
+        previous_line = line
+    }
+    w.begin_object()
+    w.key("value")
+    w.series(value)
+    w.key("direction")
+    w.series(direction)
+    w.key("long")
+    w.series(up)
+    w.key("short")
+    w.series(down)
+    w.end_object()
+}
+
+/// psar is TradingView's `ta.sar`, as wickworks' pine.py computes it.
+priv fn psar(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let step = param_f64(params, ["af", "step"], 0.02)
+    let maximum = param_f64(params, ["max", "maxAf"], 0.2)
+    let n = b.len()
+    let below = missing(n)
+    let above = missing(n)
+    let factors: Vec<f64> = Vec.filled(n, step)
+    let reversals: Vec<f64> = Vec.filled(n, 0.0)
+    let sar = 0.0
+    let extreme = 0.0
+    let factor = step
+    let is_below = false
+    for i in 1..n {
+        let first_trend_bar = false
+        if i == 1 {
+            is_below = b.close[1] - b.close[0] > MO_PINE_EPSILON
+            extreme = if is_below { b.high[1] } else { b.low[1] }
+            sar = if is_below { b.low[0] } else { b.high[0] }
+            first_trend_bar = true
+            factor = step
+        }
+        sar += factor * (extreme - sar)
+        if is_below && sar - b.low[i] > MO_PINE_EPSILON {
+            first_trend_bar = true
+            is_below = false
+            sar = std.f64.max(b.high[i], extreme)
+            extreme = b.low[i]
+            factor = step
+            reversals[i] = 1.0
+        } else if !is_below && sar - b.high[i] < -MO_PINE_EPSILON {
+            first_trend_bar = true
+            is_below = true
+            sar = std.f64.min(b.low[i], extreme)
+            extreme = b.high[i]
+            factor = step
+            reversals[i] = 1.0
+        }
+        if !first_trend_bar {
+            if is_below && b.high[i] - extreme > MO_PINE_EPSILON {
+                extreme = b.high[i]
+                factor = std.f64.min(factor + step, maximum)
+            } else if !is_below && b.low[i] - extreme < -MO_PINE_EPSILON {
+                extreme = b.low[i]
+                factor = std.f64.min(factor + step, maximum)
+            }
+        }
+        if is_below {
+            sar = std.f64.min(sar, b.low[i - 1])
+            if i >= 2 { sar = std.f64.min(sar, b.low[i - 2]) }
+            below[i] = sar
+        } else {
+            sar = std.f64.max(sar, b.high[i - 1])
+            if i >= 2 { sar = std.f64.max(sar, b.high[i - 2]) }
+            above[i] = sar
+        }
+        factors[i] = factor
+    }
+    w.begin_object()
+    w.key("long")
+    w.series(below)
+    w.key("short")
+    w.series(above)
+    w.key("af")
+    w.series(factors)
+    w.key("reversal")
+    w.series(reversals)
+    w.end_object()
+}
+
+/// mo_midprice is the middle of the highest high and lowest low of the last `length` bars.
+priv fn mo_midprice(b: Bars, length: u64) -> Vec<f64> {
+    let highest = mo_rolling_extreme(b.high, length, length, true)
+    let lowest = mo_rolling_extreme(b.low, length, length, false)
+    for i in 0..b.len() { highest[i] = 0.5 * (lowest[i] + highest[i]) }
+    highest
+}
+
+/// ichimoku writes the spans shifted `kijun - 1` bars forward and drops the part beyond the
+/// last bar. `chikou` is each bar's own close, missing on the first `kijun - 1` bars.
+priv fn ichimoku(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let tenkan = param_u64(params, ["tenkan"], 9)
+    let kijun = param_u64(params, ["kijun"], 26)
+    let senkou = param_u64(params, ["senkou"], 52)
+    let n = b.len()
+    if n < senkou {
+        mo_write_empty(mut w, ["spanA", "spanB", "tenkan", "kijun", "chikou"])
+        return
+    }
+    let conversion = mo_midprice(b, tenkan)
+    let base = mo_midprice(b, kijun)
+    let long_mid = mo_midprice(b, senkou)
+    let shift = kijun - 1
+    let span_a = missing(n)
+    let span_b = missing(n)
+    let chikou = b.close.clone()
+    for i in 0..shift { chikou[i] = NA }
+    for i in shift..n {
+        span_a[i] = 0.5 * (conversion[i - shift] + base[i - shift])
+        span_b[i] = long_mid[i - shift]
+    }
+    w.begin_object()
+    w.key("spanA")
+    w.series(span_a)
+    w.key("spanB")
+    w.series(span_b)
+    w.key("tenkan")
+    w.series(conversion)
+    w.key("kijun")
+    w.series(base)
+    w.key("chikou")
+    w.series(chikou)
+    w.end_object()
+}
+
+/// aroon measures how long ago the highest high and lowest low of `length + 1` bars were.
+priv fn aroon(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let length = param_u64(params, ["length"], 14)
+    let n = b.len()
+    if length >= n {
+        mo_write_empty(mut w, ["up", "down", "oscillator"])
+        return
+    }
+    let highest = mo_rolling_extreme_index(b.high, length + 1, true)
+    let lowest = mo_rolling_extreme_index(b.low, length + 1, false)
+    let up = missing(n)
+    let down = missing(n)
+    let oscillator = missing(n)
+    let size = length.to_f64()
+    for i in length..n {
+        up[i] = MO_AROON_SCALAR * (1.0 - (i - highest[i]).to_f64() / size)
+        down[i] = MO_AROON_SCALAR * (1.0 - (i - lowest[i]).to_f64() / size)
+        oscillator[i] = up[i] - down[i]
+    }
+    w.begin_object()
+    w.key("down")
+    w.series(down)
+    w.key("up")
+    w.series(up)
+    w.key("oscillator")
+    w.series(oscillator)
+    w.end_object()
+}
+
+/// chandelier_exit is pandas-ta's Chandelier Exit: stops two ATRs inside the rolling extremes,
+/// and the direction of the last close beyond the previous bar's stop.
+priv fn chandelier_exit(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let length = param_u64(params, ["length"], 22)
+    let atr_length = param_u64(params, ["atrLength", "atr_length"], 22)
+    let n = b.len()
+    if length >= n || atr_length >= n {
+        mo_write_empty(mut w, ["long", "short", "direction"])
+        return
+    }
+    let atr = mo_atr(b, atr_length)
+    let long = mo_rolling_extreme(b.high, length, 1, true)
+    let short = mo_rolling_extreme(b.low, length, 1, false)
+    for i in 0..n {
+        let band = atr[i] * MO_CHANDELIER_MULTIPLIER
+        long[i] -= band
+        short[i] += band
+    }
+    let direction = missing(n)
+    let last: f64 = 1.0
+    for i in 0..n {
+        if i > 0 {
+            let up = b.close[i] > long[i - 1]
+            let down = b.close[i] < short[i - 1]
+            if up && !down { last = 1.0 }
+            if down && !up { last = -1.0 }
+        }
+        direction[i] = last
+    }
+    w.begin_object()
+    w.key("long")
+    w.series(long)
+    w.key("short")
+    w.series(short)
+    w.key("direction")
+    w.series(direction)
+    w.end_object()
+}

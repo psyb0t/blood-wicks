@@ -1,0 +1,154 @@
+namespace wicks
+
+priv const SER_PARAM_LENGTH: str = "length"
+priv const SER_PARAM_FAST: str = "fast"
+priv const SER_PARAM_SLOW: str = "slow"
+/// The band widths of `"bands": true`.
+priv const SER_VWAP_BAND_ONE: f64 = 1.0
+priv const SER_VWAP_BAND_TWO: f64 = 2.0
+
+/// ser_length reads the `length` parameter.
+priv fn ser_length(params: std.json.Value, fallback: u64) -> u64 {
+    param_u64(params, [SER_PARAM_LENGTH], fallback)
+}
+
+/// ser_write_field writes one named series of an object output.
+priv fn ser_write_field(mut w: JsonWriter, name: str, x: [f64]) {
+    w.key(name)
+    w.series(x)
+}
+
+priv fn ser_write_bands(mut w: JsonWriter, bands: SerBands) {
+    w.begin_object()
+    ser_write_field(mut w, "upper", bands.upper)
+    ser_write_field(mut w, "middle", bands.middle)
+    ser_write_field(mut w, "lower", bands.lower)
+    w.end_object()
+}
+
+/// ser_vwap_multipliers reads `bands`: absent or false for none, true for the defaults, or the
+/// list of widths.
+priv fn ser_vwap_multipliers(params: std.json.Value) -> Vec<f64> {
+    let widths: Vec<f64> = []
+    let .Some(value) = param(params, ["bands"]) else { return widths }
+    if value.as_bool() is .Some(on) {
+        if on {
+            widths.push(SER_VWAP_BAND_ONE)
+            widths.push(SER_VWAP_BAND_TWO)
+        }
+        return widths
+    }
+    let .List { items } = value else { return widths }
+    for i in 0..items.len() {
+        if items[i].as_f64() is .Some(k) { widths.push(k) }
+    }
+    widths
+}
+
+/// ser_write_vwap writes the VWAP line alone, or with `bands` an object with the line, its
+/// deviation and one pair of bands per width.
+priv fn ser_write_vwap(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let anchor = param_str(params, ["anchor"], "D")
+    let offset: i64 = 0
+    if param(params, ["sessionOffset", "session_offset"]) is .Some(value) {
+        offset = ser_parse_duration(value)
+    }
+    let n = b.len()
+    // pandas-ta returns nothing at all below its minimum, which serializes as an empty list.
+    let line: Vec<f64> = []
+    if n >= SER_VWAP_MIN_BARS { line = vwap(b, anchor, offset) }
+    let widths = ser_vwap_multipliers(params)
+    if widths.is_empty() {
+        w.series(line)
+        return
+    }
+    let deviation: Vec<f64> = []
+    if n >= SER_VWAP_MIN_BARS { deviation = ser_vwap_std_dev(b, anchor, offset, line) }
+    w.begin_object()
+    ser_write_field(mut w, "vwap", line)
+    ser_write_field(mut w, "stdDev", deviation)
+    w.key("bands")
+    w.begin_array()
+    for k in widths {
+        let upper = Vec.with_capacity<f64>(line.len())
+        let lower = Vec.with_capacity<f64>(line.len())
+        for i in 0..line.len() {
+            upper.push(line[i] + k * deviation[i])
+            lower.push(line[i] - k * deviation[i])
+        }
+        w.begin_object()
+        w.key("multiplier")
+        w.number(k)
+        ser_write_field(mut w, "upper", upper)
+        ser_write_field(mut w, "lower", lower)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// run_series writes the single and multi-column series indicators from wickworks' "Series"
+/// group. It returns false when `kind` is not one of them.
+pub fn run_series(mut ctx: Context, kind: str, params: std.json.Value, mut w: JsonWriter) -> bool {
+    let b = ctx.bars
+    match kind {
+        "rsi" => w.series(rsi(b.close, ser_length(params, 14))),
+        "ema" => w.series(ema(b.close, ser_length(params, 50))),
+        "sma" => w.series(sma(b.close, ser_length(params, 21))),
+        "atr" => w.series(atr(b, ser_length(params, 14))),
+        "mfi" => w.series(mfi(b, ser_length(params, 14))),
+        "vwap" => ser_write_vwap(b, params, mut w),
+        "macd" => {
+            let fast = param_u64(params, [SER_PARAM_FAST], 12)
+            let slow = param_u64(params, [SER_PARAM_SLOW], 26)
+            let out = macd(b.close, fast, slow, param_u64(params, ["signal"], 9))
+            w.begin_object()
+            ser_write_field(mut w, "macd", out.line)
+            ser_write_field(mut w, "signal", out.signal)
+            ser_write_field(mut w, "hist", out.hist)
+            w.end_object()
+        }
+        "stoch" => {
+            let k = param_u64(params, ["k"], 14)
+            let d = param_u64(params, ["d"], 3)
+            let out = stoch(b, k, d, param_u64(params, ["smoothK", "smooth_k", "smooth"], 3))
+            w.begin_object()
+            ser_write_field(mut w, "k", out.k)
+            ser_write_field(mut w, "d", out.d)
+            w.end_object()
+        }
+        "adx" => {
+            let out = adx(b, ser_length(params, 14))
+            w.begin_object()
+            ser_write_field(mut w, "adx", out.adx)
+            ser_write_field(mut w, "diPlus", out.plus)
+            ser_write_field(mut w, "diMinus", out.minus)
+            w.end_object()
+        }
+        "bbands" => {
+            let width = param_f64(params, ["std"], 2.0)
+            ser_write_bands(mut w, bbands(b.close, ser_length(params, 20), width))
+        }
+        "donchian" => ser_write_bands(mut w, donchian(b, ser_length(params, 20))),
+        "willr" => w.series(willr(b, ser_length(params, 14))),
+        "cci" => w.series(cci(b, ser_length(params, 20), param_f64(params, ["c"], 0.015))),
+        "roc" => w.series(roc(b.close, ser_length(params, 10))),
+        "mom" => w.series(mom(b.close, ser_length(params, 10))),
+        "natr" => w.series(natr(b, ser_length(params, 14))),
+        "uo" => {
+            let fast = param_u64(params, [SER_PARAM_FAST], 7)
+            let medium = param_u64(params, ["medium"], 14)
+            w.series(uo(b, fast, medium, param_u64(params, [SER_PARAM_SLOW], 28)))
+        }
+        "obv" => w.series(obv(b)),
+        "ad" => w.series(ad(b)),
+        "cmf" => w.series(cmf(b, ser_length(params, 20))),
+        "adosc" => {
+            let fast = param_u64(params, [SER_PARAM_FAST], 3)
+            w.series(adosc(b, fast, param_u64(params, [SER_PARAM_SLOW], 10)))
+        }
+        "vwma" => w.series(vwma(b, ser_length(params, 10))),
+        _ => return false,
+    }
+    true
+}

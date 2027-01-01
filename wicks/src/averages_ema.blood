@@ -1,0 +1,92 @@
+namespace wicks
+
+/// MA_T3_A is pandas-ta's t3 volume factor.
+const MA_T3_A: f64 = 0.7
+
+/// ma_unless_all_missing empties a series with no present value, which pandas-ta drops.
+priv fn ma_unless_all_missing(move x: Vec<f64>) -> Vec<f64> {
+    for i in 0..x.len() {
+        if !is_na(x[i]) { return x }
+    }
+    []
+}
+
+/// rma is pandas-ta's `rma`: ewm with alpha 1 / length from the first bar, with no warm-up.
+pub fn rma(close: [f64], length: u64) -> Vec<f64> {
+    if length == 0 || close.len() < length { return [] }
+    ewm_from(close, 1.0 / length.to_f64())
+}
+
+/// dema is twice the ema less the ema of the ema.
+pub fn dema(close: [f64], length: u64) -> Vec<f64> {
+    let n = close.len()
+    if length == 0 || n < length { return [] }
+    let first = ema(close, length)
+    let second = ema(first, length)
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0..n { out.push(2.0 * first[i] - second[i]) }
+    ma_unless_all_missing(move out)
+}
+
+/// tema is the triple ema, 3 * (e1 - e2) + e3. pandas-ta wants 3 * length bars.
+pub fn tema(close: [f64], length: u64) -> Vec<f64> {
+    let n = close.len()
+    if length == 0 || length > n / 3 { return [] }
+    let e1 = ema(close, length)
+    let e2 = ema(e1, length)
+    let e3 = ema(e2, length)
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0..n { out.push(3.0 * (e1[i] - e2[i]) + e3[i]) }
+    out
+}
+
+/// t3 is Tillson's average over six chained emas. pandas-ta wants 5 * (length + 1) bars.
+pub fn t3(close: [f64], length: u64) -> Vec<f64> {
+    let n = close.len()
+    if length == 0 || length >= n / 5 { return [] }
+    let square = std.f64.pow(MA_T3_A, 2.0)
+    let cube = std.f64.pow(MA_T3_A, 3.0)
+    let c1 = -MA_T3_A * square
+    let c2 = 3.0 * square + 3.0 * cube
+    let c3 = -6.0 * square - 3.0 * MA_T3_A - 3.0 * cube
+    let c4 = cube + 3.0 * square + 3.0 * MA_T3_A + 1.0
+    let e1 = ema(close, length)
+    let e2 = ema(e1, length)
+    let e3 = ema(e2, length)
+    let e4 = ema(e3, length)
+    let e5 = ema(e4, length)
+    let e6 = ema(e5, length)
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0..n { out.push(c1 * e6[i] + c2 * e5[i] + c3 * e4[i] + c4 * e3[i]) }
+    out
+}
+
+/// zlma is the ema of 2 * close - close lagged by (length - 1) / 2 bars.
+pub fn zlma(close: [f64], length: u64) -> Vec<f64> {
+    let n = close.len()
+    if length == 0 || n < length { return [] }
+    let lag = (length - 1) / 2
+    let shifted = missing(n)
+    for i in lag..n { shifted[i] = 2.0 * close[i] - close[i - lag] }
+    ma_unless_all_missing(ema(shifted, length))
+}
+
+/// trima is an sma of an sma, each over round-half-even((length + 1) / 2) bars. wickworks
+/// raises for length 1.
+pub fn trima(close: [f64], length: u64) -> Vec<f64> {
+    if length < 2 || close.len() < length { return [] }
+    let half = std.f64.round_ties_even(0.5 * (length + 1).to_f64()).to_u64()
+    sma(sma(close, half), half)
+}
+
+test "tema and t3 want more bars than their length" {
+    let x: Vec<f64> = Vec.filled(14, 1.0)
+    assert tema(x, 4).len() == 14 && tema(x, 5).len() == 0
+    assert t3(x, 1).len() == 14 && t3(x, 2).len() == 0
+}
+
+test "trima rounds half to even" {
+    let x: Vec<f64> = [1.0, 2.0, 3.0, 4.0]
+    let out = trima(x, 4)
+    assert is_na(out[1]) && out[2] == 2.0
+}

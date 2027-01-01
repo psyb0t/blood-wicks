@@ -1,0 +1,349 @@
+namespace wicks
+
+/// AN_SWING_LENGTH is the swing window of the analysis pass: a swing is confirmed this many bars
+/// after its pivot.
+pub const AN_SWING_LENGTH: u64 = 15
+
+/// AN_NONE marks a bar index that does not exist.
+pub const AN_NONE: i64 = -1
+
+/// AnSwing is a confirmed swing: `kind` 1 is a swing high, -1 a swing low.
+@derive(Copy)
+pub struct AnSwing {
+    pub idx: u64
+    pub kind: i64
+    pub level: f64
+    pub confirmed: u64
+}
+
+/// AnChange is the structure right after a swing was confirmed: the last four swings `s0..s3`,
+/// meaningful when `full`.
+pub struct AnChange {
+    pub bar: u64
+    pub swing: AnSwing
+    pub full: bool
+    pub s0: AnSwing
+    pub s1: AnSwing
+    pub s2: AnSwing
+    pub s3: AnSwing
+}
+
+/// AnSwings is every reported swing and the structure after each change.
+pub struct AnSwings {
+    pub swings: Vec<AnSwing>
+    pub changes: Vec<AnChange>
+}
+
+/// AnBlock is an order block. Its touch events are `touch_len` entries of the shared touch list
+/// starting at `touch_start`.
+pub struct AnBlock {
+    pub kind: i64
+    pub top: f64
+    pub bottom: f64
+    pub idx: u64
+    pub confirmed: u64
+    pub mitigated_wick: i64
+    pub mitigated_close: i64
+    pub distance: f64
+    pub touch_start: u64
+    pub touch_len: u64
+    pub touch_count: u64
+}
+
+/// AnGap is a fair value gap on the middle bar `idx` of its three bars.
+@derive(Copy)
+pub struct AnGap {
+    pub kind: i64
+    pub top: f64
+    pub bottom: f64
+    pub idx: u64
+    pub mitigated: i64
+    pub distance: f64
+}
+
+/// AnBreak is a BOS or CHoCH event on the swing at `idx`.
+@derive(Copy)
+pub struct AnBreak {
+    pub is_choch: bool
+    pub direction: i64
+    pub level: f64
+    pub idx: u64
+    pub broken: u64
+    pub confirmed: u64
+}
+
+/// an_detect_swings is wickworks' causal swing detection: a pivot is the highest high (lowest
+/// low) from `length - 1` bars before to `length` bars after it. A pivot of the same kind as the
+/// last structure swing replaces it only when more extreme, and is dropped otherwise.
+pub fn an_detect_swings(high: [f64], low: [f64], length: u64) -> AnSwings {
+    let n = high.len()
+    let swings: Vec<AnSwing> = []
+    let changes: Vec<AnChange> = []
+    let sequence: Vec<AnSwing> = []
+    let none = AnSwing { idx: 0, kind: 0, level: 0.0, confirmed: 0 }
+    let first = length * 2 - 1
+    for idx in first..n {
+        if idx + length >= n { break }
+        let from = idx + 1 - length
+        let to = idx + length + 1
+        let kind: i64 = 0
+        if high[idx] == an_highest(high, from, to) {
+            kind = 1
+        } else if low[idx] == an_lowest(low, from, to) {
+            kind = -1
+        }
+        if kind == 0 { continue }
+        let level = if kind == 1 { high[idx] } else { low[idx] }
+        let swing = AnSwing { idx, kind, level, confirmed: idx + length }
+        let count = sequence.len()
+        if count > 0 && sequence[count - 1].kind == kind {
+            let previous = sequence[count - 1].level
+            let extreme = if kind == 1 { level > previous } else { level < previous }
+            if !extreme { continue }
+            sequence[count - 1] = swing
+        } else {
+            sequence.push(swing)
+        }
+        swings.push(swing)
+        let size = sequence.len()
+        let change = AnChange {
+            bar: swing.confirmed, swing, full: false, s0: none, s1: none, s2: none, s3: none,
+        }
+        if size >= 4 {
+            change.full = true
+            change.s0 = sequence[size - 4]
+            change.s1 = sequence[size - 3]
+            change.s2 = sequence[size - 2]
+            change.s3 = sequence[size - 1]
+        }
+        changes.push(change)
+    }
+    AnSwings { swings, changes }
+}
+
+/// AnPending is a four-swing pattern waiting for, or just given, the close that breaks it.
+@derive(Copy)
+priv struct AnPending {
+    is_choch: bool
+    direction: i64
+    level: f64
+    idx: u64
+    broken: u64
+}
+
+priv fn an_beyond(value: f64, direction: i64, level: f64) -> bool {
+    if direction == 1 { value > level } else { value < level }
+}
+
+/// an_pattern matches the upstream four-swing patterns: 0 none, 1 BOS, 2 CHoCH, with the
+/// direction given by the last swing's kind.
+priv fn an_pattern(c: AnChange) -> u64 {
+    let l0 = c.s0.level
+    let l1 = c.s1.level
+    let l2 = c.s2.level
+    let l3 = c.s3.level
+    if c.s3.kind == 1 {
+        if l0 < l2 && l2 < l1 && l1 < l3 { return 1 }
+        if l3 > l1 && l1 > l0 && l0 > l2 { return 2 }
+        return 0
+    }
+    if l0 > l2 && l2 > l1 && l1 > l3 { return 1 }
+    if l3 < l1 && l1 < l0 && l0 < l2 { return 2 }
+    0
+}
+
+/// an_detect_breaks returns BOS/CHoCH events in confirmation order. An event is confirmed once
+/// its pattern's fourth swing is confirmed and a close has passed the broken swing.
+pub fn an_detect_breaks(close: [f64], changes: [AnChange]) -> Vec<AnBreak> {
+    let n = close.len()
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let pending: Vec<AnPending> = []
+    let events: Vec<AnBreak> = []
+    let next: u64 = 0
+    for bar in 0..n {
+        let batch: Vec<AnPending> = []
+        let still: Vec<AnPending> = []
+        for item in pending {
+            if an_beyond(close[bar], item.direction, item.level) {
+                let hit = item
+                hit.broken = bar
+                batch.push(hit)
+            } else {
+                still.push(item)
+            }
+        }
+        pending = move still
+
+        if next < changes.len() && changes[next].bar == bar {
+            let pattern = if changes[next].full { an_pattern(changes[next]) } else { 0 }
+            let broken_swing = changes[next].s1
+            let direction = changes[next].s3.kind
+            next += 1
+            if pattern != 0 && !seen[broken_swing.idx] {
+                seen[broken_swing.idx] = true
+                let item = AnPending {
+                    is_choch: pattern == 2,
+                    direction,
+                    level: broken_swing.level,
+                    idx: broken_swing.idx,
+                    broken: 0,
+                }
+                let found = for i in broken_swing.idx + 2..bar + 1 {
+                    if an_beyond(close[i], item.direction, item.level) {
+                        item.broken = i
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if found { batch.push(item) } else { pending.push(item) }
+            }
+        }
+
+        if batch.len() == 0 { continue }
+        batch.sort_by { (a: AnPending, b: AnPending) -> std.Ordering => a.idx.cmp(b.idx) }
+        let kept: Vec<AnPending> = []
+        for item in batch {
+            let survivors: Vec<AnPending> = []
+            for other in kept {
+                if other.broken < item.broken { survivors.push(other) }
+            }
+            survivors.push(item)
+            kept = move survivors
+        }
+        let newest: u64 = 0
+        for item in kept { newest = std.num.max(newest, item.idx) }
+        let later: Vec<AnPending> = []
+        for item in pending {
+            if item.idx > newest { later.push(item) }
+        }
+        pending = move later
+        for item in kept {
+            events.push(AnBreak {
+                is_choch: item.is_choch,
+                direction: item.direction,
+                level: item.level,
+                idx: item.idx,
+                broken: item.broken,
+                confirmed: bar,
+            })
+        }
+    }
+    events
+}
+
+/// an_first_below returns the first bar from `from` whose value is below `edge`, or AN_NONE.
+priv fn an_first_below(x: [f64], from: u64, edge: f64) -> i64 {
+    for i in from..x.len() {
+        if x[i] < edge { return i.to_i64() }
+    }
+    AN_NONE
+}
+
+priv fn an_first_above(x: [f64], from: u64, edge: f64) -> i64 {
+    for i in from..x.len() {
+        if x[i] > edge { return i.to_i64() }
+    }
+    AN_NONE
+}
+
+priv fn an_block(b: Bars, kind: i64, origin: u64, bar: u64, body: [f64]) -> AnBlock {
+    let top = b.high[origin]
+    let bottom = b.low[origin]
+    let wick = if kind == 1 {
+        an_first_below(b.low, bar + 1, bottom)
+    } else {
+        an_first_above(b.high, bar + 1, top)
+    }
+    let by_close = if kind == 1 {
+        an_first_below(body, bar + 1, bottom)
+    } else {
+        an_first_above(body, bar + 1, top)
+    }
+    AnBlock {
+        kind, top, bottom, idx: origin, confirmed: bar, mitigated_wick: wick,
+        mitigated_close: by_close, distance: 0.0, touch_start: 0, touch_len: 0, touch_count: 0,
+    }
+}
+
+/// an_detect_order_blocks marks, once per swing, the lowest (highest) bar between a swing high
+/// (low) and the first close past it. Blocks come in the order they were confirmed.
+pub fn an_detect_order_blocks(b: Bars, changes: [AnChange]) -> Vec<AnBlock> {
+    let n = b.len()
+    let body_low = Vec.with_capacity<f64>(n)
+    let body_high = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        body_low.push(std.f64.min(b.open[i], b.close[i]))
+        body_high.push(std.f64.max(b.open[i], b.close[i]))
+    }
+    let last_high: Option<AnSwing> = .None
+    let last_low: Option<AnSwing> = .None
+    let used: Vec<bool> = Vec.filled(n, false)
+    let blocks: Vec<AnBlock> = []
+    let next: u64 = 0
+    for bar in 0..n {
+        if next < changes.len() && changes[next].bar == bar {
+            let swing = changes[next].swing
+            next += 1
+            if swing.kind == 1 { last_high = .Some(swing) } else { last_low = .Some(swing) }
+        }
+        if last_high is .Some(s) {
+            if !used[s.idx] && b.close[bar] > s.level {
+                used[s.idx] = true
+                let origin = s.idx + 1
+                for i in s.idx + 1..bar {
+                    if b.low[i] <= b.low[origin] { origin = i }
+                }
+                blocks.push(an_block(b, 1, origin, bar, body_low))
+            }
+        }
+        if last_low is .Some(s) {
+            if !used[s.idx] && b.close[bar] < s.level {
+                used[s.idx] = true
+                let origin = s.idx + 1
+                for i in s.idx + 1..bar {
+                    if b.high[i] >= b.high[origin] { origin = i }
+                }
+                blocks.push(an_block(b, -1, origin, bar, body_high))
+            }
+        }
+    }
+    blocks
+}
+
+/// an_detect_fvgs is smartmoneyconcepts' three-bar fair value gap, unjoined, in bar order.
+pub fn an_detect_fvgs(b: Bars) -> Vec<AnGap> {
+    let n = b.len()
+    let gaps: Vec<AnGap> = []
+    for i in 1..n {
+        if i + 1 >= n { break }
+        let up = b.close[i] > b.open[i]
+        let bullish = up && b.high[i - 1] < b.low[i + 1]
+        let bearish = b.close[i] < b.open[i] && b.low[i - 1] > b.high[i + 1]
+        if !bullish && !bearish { continue }
+        let kind: i64 = if up { 1 } else { -1 }
+        let top = if up { b.low[i + 1] } else { b.low[i - 1] }
+        let bottom = if up { b.high[i - 1] } else { b.high[i + 1] }
+        let mitigated = AN_NONE
+        for j in i + 2..n {
+            let reached = if up { b.low[j] <= top } else { b.high[j] >= bottom }
+            if reached {
+                mitigated = j.to_i64()
+                break
+            }
+        }
+        gaps.push(AnGap { kind, top, bottom, idx: i, mitigated, distance: 0.0 })
+    }
+    gaps
+}
+
+test "an_detect_fvgs reports a three-bar gap and the bar that mitigates it" {
+    let b = Bars.with_capacity(4)
+    b.push(1, 1.0, 2.0, 0.5, 1.5, 1.0)
+    b.push(2, 1.5, 4.0, 1.5, 4.0, 1.0)
+    b.push(3, 4.0, 5.0, 3.0, 4.5, 1.0)
+    b.push(4, 4.5, 4.5, 2.5, 3.0, 1.0)
+    let gaps = an_detect_fvgs(b)
+    assert gaps.len() == 1
+    assert gaps[0].kind == 1 && gaps[0].top == 3.0 && gaps[0].bottom == 2.0 && gaps[0].mitigated == 3
+}

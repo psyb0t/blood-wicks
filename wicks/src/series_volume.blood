@@ -1,0 +1,162 @@
+namespace wicks
+
+priv const SER_SECONDS_PER_DAY: i64 = 86_400
+priv const SER_DAYS_PER_WEEK: i64 = 7
+/// 1970-01-01 is a Thursday, three days into a week that starts on Monday.
+priv const SER_EPOCH_WEEKDAY: i64 = 3
+priv const SER_TYPICAL_PRICES: f64 = 3.0
+/// pandas needs two bars before it accepts a time index as ordered.
+pub const SER_VWAP_MIN_BARS: u64 = 2
+
+/// ser_floor_div divides rounding down; `b` is positive.
+priv fn ser_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// ser_period labels the UTC day, Monday-to-Sunday week ("W") or month ("M") a bar falls in.
+priv fn ser_period(time: i64, anchor: str) -> i64 {
+    let day = ser_floor_div(time, SER_SECONDS_PER_DAY)
+    if anchor == "W" || anchor == "w" { return ser_floor_div(day + SER_EPOCH_WEEKDAY, SER_DAYS_PER_WEEK) }
+    if anchor != "M" && anchor != "m" { return day }
+    if day < std.time.CIVIL_MIN_DAY || day > std.time.CIVIL_MAX_DAY { return day }
+    let date = std.time.civil_from_days(day)
+    day - date.day.to_i64() + 1
+}
+
+/// ser_period_cumsum is pandas' grouped `cumsum` over the anchor periods of the shifted bar
+/// times: compensated, restarting with each period, and skipping missing values.
+priv fn ser_period_cumsum(x: [f64], time: [i64], anchor: str, offset_sec: i64) -> Vec<f64> {
+    let n = x.len()
+    let out = missing(n)
+    let total: f64 = 0.0
+    let compensation: f64 = 0.0
+    let current: i64 = 0
+    for i in 0..n {
+        let period = ser_period(time[i] + offset_sec, anchor)
+        if i == 0 || period != current {
+            current = period
+            total = 0.0
+            compensation = 0.0
+        }
+        if is_na(x[i]) { continue }
+        let y = x[i] - compensation
+        let t = total + y
+        compensation = t - total - y
+        total = t
+        out[i] = t
+    }
+    out
+}
+
+/// vwap is pandas-ta's `vwap`: typical price weighted by volume, restarting with each `anchor`
+/// period ("D", "W" or "M") of the bar time shifted by `offset_sec`. A period has no value
+/// until it has volume, and fewer than two bars have none at all.
+pub fn vwap(b: Bars, anchor: str, offset_sec: i64) -> Vec<f64> {
+    let n = b.len()
+    if n < SER_VWAP_MIN_BARS { return missing(n) }
+    let weighted = missing(n)
+    for i in 0..n {
+        weighted[i] = (b.high[i] + b.low[i] + b.close[i]) / SER_TYPICAL_PRICES * b.volume[i]
+    }
+    let money = ser_period_cumsum(weighted, b.time, anchor, offset_sec)
+    let volume = ser_period_cumsum(b.volume, b.time, anchor, offset_sec)
+    let out = missing(n)
+    for i in 0..n { out[i] = money[i] / volume[i] }
+    out
+}
+
+/// ser_vwap_std_dev is wickworks' volume-weighted deviation of the typical price around the
+/// running VWAP `line`, per anchor period.
+pub fn ser_vwap_std_dev(b: Bars, anchor: str, offset_sec: i64, line: [f64]) -> Vec<f64> {
+    let n = b.len()
+    let spread = missing(n)
+    for i in 0..n {
+        let distance = (b.high[i] + b.low[i] + b.close[i]) / SER_TYPICAL_PRICES - line[i]
+        spread[i] = b.volume[i] * (distance * distance)
+    }
+    let spread_total = ser_period_cumsum(spread, b.time, anchor, offset_sec)
+    let volume_total = ser_period_cumsum(b.volume, b.time, anchor, offset_sec)
+    let out = missing(n)
+    for i in 0..n { out[i] = std.f64.sqrt(spread_total[i] / volume_total[i]) }
+    out
+}
+
+/// obv is pandas-ta's On Balance Volume: the running sum of volume signed by the close's move.
+/// Bar 0 has no value.
+pub fn obv(b: Bars) -> Vec<f64> {
+    let n = b.len()
+    let out = missing(n)
+    let total = 0.0
+    for i in 1..n {
+        let change = b.close[i] - b.close[i - 1]
+        let sign = if change > 0.0 { 1.0 } else if change < 0.0 { -1.0 } else { 0.0 }
+        total += sign * b.volume[i]
+        out[i] = total
+    }
+    out
+}
+
+/// ser_money_flow_volume is each bar's volume scaled by where it closed in its range.
+priv fn ser_money_flow_volume(b: Bars) -> Vec<f64> {
+    let n = b.len()
+    let range = ser_non_zero_range(b.high, b.low)
+    let out = missing(n)
+    for i in 0..n {
+        out[i] = (2.0 * b.close[i] - (b.high[i] + b.low[i])) * (b.volume[i] / range[i])
+    }
+    out
+}
+
+/// ad is pandas-ta's Accumulation/Distribution line.
+pub fn ad(b: Bars) -> Vec<f64> {
+    let out = ser_money_flow_volume(b)
+    let total = 0.0
+    for i in 0..out.len() {
+        total += out[i]
+        out[i] = total
+    }
+    out
+}
+
+/// cmf is pandas-ta's Chaikin Money Flow over `length` bars.
+pub fn cmf(b: Bars, length: u64) -> Vec<f64> {
+    let n = b.len()
+    let flow = ser_rolling_sum(ser_money_flow_volume(b), length)
+    let volume = ser_rolling_sum(b.volume, length)
+    let out = missing(n)
+    for i in 0..n { out[i] = flow[i] / volume[i] }
+    out
+}
+
+/// adosc is pandas-ta's Chaikin oscillator: the fast EMA of the `ad` line less the slow one.
+pub fn adosc(b: Bars, fast: u64, slow: u64) -> Vec<f64> {
+    let n = b.len()
+    let line = ad(b)
+    let quick = ser_ema(line, fast)
+    let slower = ser_ema(line, slow)
+    let out = missing(n)
+    for i in 0..n { out[i] = quick[i] - slower[i] }
+    out
+}
+
+/// vwma is pandas-ta's volume-weighted moving average over `length` bars.
+pub fn vwma(b: Bars, length: u64) -> Vec<f64> {
+    let n = b.len()
+    let weighted = missing(n)
+    for i in 0..n { weighted[i] = b.close[i] * b.volume[i] }
+    let money = ser_convolve_mean(weighted, length)
+    let volume = ser_convolve_mean(b.volume, length)
+    let out = missing(n)
+    for i in 0..n { out[i] = money[i] / volume[i] }
+    out
+}
+
+test "weeks start on monday and months on the first" {
+    let monday: i64 = 4 * 86_400
+    assert ser_period(monday - 1, "W") != ser_period(monday, "W")
+    assert ser_period(monday, "W") == ser_period(monday + 6 * 86_400, "W")
+    let february: i64 = 31 * 86_400
+    assert ser_period(february - 1, "M") != ser_period(february, "M")
+    assert ser_period(-1, "D") == -1
+}

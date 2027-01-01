@@ -1,0 +1,58 @@
+namespace wicks
+
+priv fn val_sum(a: u64, b: u64) -> u64 { std.u64.saturating_add(a, b) }
+
+priv fn val_length(params: std.json.Value, fallback: u64) -> u64 {
+    param_u64(params, ["length"], fallback)
+}
+
+/// required_bars is the number of bars `kind` needs with these parameters. Types without a rule
+/// of their own need `min_bars`.
+pub fn required_bars(kind: str, params: std.json.Value, min_bars: u64) -> u64 {
+    let need: u64 = match kind {
+        "rsi" | "atr" | "mfi" | "natr" | "aroon" | "vortex" => val_sum(val_length(params, 14), 1),
+        "roc" | "mom" | "supertrend" => val_sum(val_length(params, 10), 1),
+        "fisher" => val_sum(val_length(params, 9), 1),
+        "ema" => val_length(params, 50),
+        "sma" | "hma" | "wma" | "dema" | "tema" => val_length(params, 21),
+        "bbands" | "donchian" | "cci" | "cmf" => val_length(params, 20),
+        "willr" | "linreg" | "sinwma" => val_length(params, 14),
+        "vwma" | "t3" | "kama" | "alma" | "zlma" | "rma" | "fwma" | "swma" | "trima" => val_length(params, 10),
+        "jma" => val_length(params, 7),
+        "vwap" | "obv" | "ad" => 1,
+        "psar" => 2,
+        "macd" => val_sum(param_u64(params, ["slow"], 26), param_u64(params, ["signal"], 9)),
+        "kvo" => val_sum(param_u64(params, ["slow"], 55), param_u64(params, ["signal"], 13)),
+        "tsi" => val_sum(param_u64(params, ["slow"], 25), param_u64(params, ["signal"], 13)),
+        "uo" => val_sum(param_u64(params, ["slow"], 28), 1),
+        "adosc" => param_u64(params, ["slow"], 10),
+        "stoch" => val_sum(
+            val_sum(param_u64(params, ["k"], 14), param_u64(params, ["d"], 3)),
+            param_u64(params, ["smoothK", "smooth_k", "smooth"], 3),
+        ),
+        "adx" => std.u64.saturating_mul(val_length(params, 14), 2),
+        "ichimoku" => param_u64(params, ["senkou"], 52),
+        "stochrsi" => val_sum(
+            val_sum(param_u64(params, ["rsiLength", "rsi_length"], 14), val_length(params, 14)),
+            val_sum(param_u64(params, ["k"], 3), param_u64(params, ["d"], 3)),
+        ),
+        "trix" => val_sum(
+            std.u64.saturating_mul(val_length(params, 30), 3),
+            param_u64(params, ["signal"], 9),
+        ),
+        "squeeze" => std.num.max(
+            param_u64(params, ["bbLength", "bb_length"], 20),
+            param_u64(params, ["kcLength", "kc_length"], 20),
+        ),
+        "chandelierExit" => val_sum(
+            std.num.max(val_length(params, 22), param_u64(params, ["atrLength", "atr_length"], 22)),
+            1,
+        ),
+        "kc" => std.num.max(
+            val_length(params, 20),
+            val_sum(param_u64(params, ["atrLength", "atr_length"], 10), 1),
+        ),
+        _ => min_bars,
+    }
+    std.num.max(need, 1)
+}

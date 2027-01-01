@@ -1,0 +1,225 @@
+namespace wicks_cli
+
+priv const USAGE: str = """
+Usage:
+  wicks compute REQUEST.json
+  wicks compute BARS.csv --indicators JSON [--symbol NAME] [--timeframe LABEL]
+  wicks compute BARS.csv --indicators-file FILE [--symbol NAME] [--timeframe LABEL]
+
+REQUEST.json is a request body, the same JSON POST / takes; --indicators replaces its
+indicators. BARS.csv has a header row with time, open, high, low, close and optionally volume.
+Use - to read the file from stdin. Input that starts with { is read as a request, anything else
+as CSV; --csv forces CSV.
+The response JSON goes to stdout; an error goes to stderr as JSON.
+"""
+
+priv const OK: u8 = 0
+priv const FAILED: u8 = 1
+priv const BAD_USAGE: u8 = 2
+
+priv fn read_input(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if path == "-" {
+        return std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    }
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn fail_json(kind: str, message: str) needs { std.sys.Stdio } {
+    let w = wicks.JsonWriter.new()
+    w.begin_object()
+    w.key("error")
+    w.string(kind)
+    w.key("message")
+    w.string(message)
+    w.end_object()
+    std.sys.Stdio.eprintln(w.out)
+}
+
+/// fail_deficits prints the object wickworks puts in `detail` for insufficient bars.
+priv fn fail_deficits(message: str, available: u64, deficits: [wicks.Deficit]) needs { std.sys.Stdio } {
+    let w = wicks.JsonWriter.new()
+    w.begin_object()
+    w.key("error")
+    w.string("insufficient_bars")
+    w.key("message")
+    w.string(message)
+    w.key("available")
+    w.integer(available.to_i64())
+    w.key("deficits")
+    w.begin_array()
+    for d in deficits {
+        w.begin_object()
+        w.key("outputKey")
+        w.string(d.key)
+        w.key("type")
+        w.string(d.kind)
+        w.key("required")
+        w.raw("${d.required}")
+        w.key("available")
+        w.integer(d.available.to_i64())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    std.sys.Stdio.eprintln(w.out)
+}
+
+@derive(Copy)
+priv enum Source { Request, Csv }
+
+/// BYTE_ORDER_MARK may open a request body; the request parser skips it as Python's json does.
+priv const BYTE_ORDER_MARK: str = "\u{feff}"
+
+/// input_source decides how to read the input: a request body when it is JSON (it starts with
+/// "{", after an optional byte order mark), otherwise CSV bars. `--csv` and a .csv name force CSV.
+priv fn input_source(path: str, text: str, forced_csv: bool) -> Source {
+    if forced_csv || path.ends_with(".csv") { return .Csv }
+    let body = if text.starts_with(BYTE_ORDER_MARK) { text[BYTE_ORDER_MARK.len()..text.len()] } else { text }
+    if body.trim_start().starts_with("{") { .Request } else { .Csv }
+}
+
+priv fn build_request(args: [str]) -> wicks.Request
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, wicks.RequestError } {
+    let path = args[1].clone()
+    let forced_csv = false
+    let indicators: Option<str> = .None
+    let symbol = ""
+    let timeframe = ""
+    let i: u64 = 2
+    while i < args.len() {
+        let flag = args[i].clone()
+        if flag == "--csv" {
+            forced_csv = true
+            i += 1
+            continue
+        }
+        if i + 1 >= args.len() { fail wicks.RequestError.Schema { message: "flag $flag needs a value" } }
+        let value = args[i + 1].clone()
+        match flag {
+            "--indicators" => { indicators = .Some(value) },
+            "--indicators-file" => { indicators = .Some(read_input(value)?) },
+            "--symbol" => { symbol = value },
+            "--timeframe" => { timeframe = value },
+            _ => fail wicks.RequestError.Schema { message: "unknown flag $flag" },
+        }
+        i += 2
+    }
+    let text = read_input(path)?
+    let source = input_source(path, text, forced_csv)
+    if source is .Request {
+        let req = wicks.parse_request(text)?
+        if indicators is .Some(spec) { req.specs = wicks.parse_specs_text(spec)? }
+        return req
+    }
+    let .Some(spec) = indicators else {
+        fail wicks.RequestError.Schema { message: "a CSV needs --indicators or --indicators-file" }
+    }
+    wicks.val_check_labels(symbol, timeframe)?
+    wicks.Request {
+        symbol,
+        timeframe,
+        bars: wicks.parse_csv_bars(text)?,
+        specs: wicks.parse_specs_text(spec)?,
+        huge_time: "",
+    }
+}
+
+priv fn compute(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let req = build_request(args) catch {
+        wicks.RequestError.Schema { message } => {
+            fail_json("invalid_request", message)
+            return FAILED
+        },
+        wicks.RequestError.Invalid { message } => {
+            fail_json("invalid_request", message)
+            return FAILED
+        },
+        wicks.RequestError.Issues { issues } => {
+            fail_json("invalid_request", wicks.request_error_text(issues))
+            return FAILED
+        },
+        wicks.RequestError.Unparsable => {
+            fail_json("invalid_request", wicks.PARSE_FAILED_MESSAGE)
+            return FAILED
+        },
+        wicks.RequestError.Unencodable => {
+            fail_json("invalid_request", wicks.LONE_SURROGATE_MESSAGE)
+            return FAILED
+        },
+        std.sys.IoError { .. } => {
+            fail_json("io", "could not read the input")
+            return FAILED
+        },
+        std.Malformed { .. } => {
+            fail_json("io", "the input is not valid UTF-8")
+            return FAILED
+        },
+    }
+    if req.huge_time != "" {
+        fail_json("computation_failed", wicks.huge_time_message(req.huge_time))
+        return FAILED
+    }
+    let body = wicks.compute(move req, min_bars()) catch {
+        wicks.ComputeError.Unknown { message } => {
+            fail_json("unknown_indicator", message)
+            return FAILED
+        },
+        wicks.ComputeError.Invalid { message } => {
+            fail_json("invalid_indicator", message)
+            return FAILED
+        },
+        wicks.ComputeError.InsufficientBars { message, available, deficits } => {
+            fail_deficits(message, available, deficits.view_of())
+            return FAILED
+        },
+        wicks.ComputeError.Internal { message } => {
+            fail_json("computation_failed", message)
+            return FAILED
+        },
+    }
+    body.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(body)) catch {
+        std.sys.IoError { .. } => return FAILED,
+    }
+    OK
+}
+
+/// min_bars reads MIN_BARS as wickworks does: an unset, empty or non-integer value means the
+/// default.
+pub fn min_bars() -> u64 needs { std.sys.Env } {
+    let raw = std.os.env("MIN_BARS") catch { NotFound => return wicks.DEFAULT_MIN_BARS }
+    std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } => wicks.DEFAULT_MIN_BARS,
+        std.Overflow { .. } => wicks.DEFAULT_MIN_BARS,
+    }
+}
+
+priv fn run(args: [str]) -> u8
+    needs {
+        std.sys.Fs,
+        std.sys.Stdio,
+        std.sys.Env,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Signals,
+        std.sys.Random,
+        std.tasks.Tasks,
+    } {
+    if args.len() == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+        std.sys.Stdio.eprintln(USAGE)
+        return if args.len() == 0 { BAD_USAGE } else { OK }
+    }
+    if args[0] == "compute" && args.len() >= 2 { return compute(args) }
+    if args[0] == "serve" { return serve(args) }
+    if args[0] == "healthcheck" { return healthcheck(args) }
+    std.sys.Stdio.eprintln(USAGE)
+    BAD_USAGE
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run(std.os.args())
+    }
+}

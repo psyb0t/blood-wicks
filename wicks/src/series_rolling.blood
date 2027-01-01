@@ -1,0 +1,359 @@
+namespace wicks
+
+// The numeric building blocks of the "Series" group. Each one keeps the operation order of the
+// numpy or pandas routine it stands for, because a value near zero only matches wickworks when
+// it is computed bit for bit.
+
+priv const SER_PAIRWISE_UNROLL: u64 = 8
+priv const SER_PAIRWISE_BLOCK: u64 = 128
+/// pandas' `InvCondTol`: a rolling variance that shrinks past this ratio is recomputed.
+priv const SER_INV_COND_TOL: f64 = std.f64.EPSILON * 1000.0
+
+/// ser_pairwise_sum adds `x` in the order numpy's float64 sum does.
+pub fn ser_pairwise_sum(x: [f64]) -> f64 {
+    let n = x.len()
+    if n < SER_PAIRWISE_UNROLL {
+        let total = 0.0
+        for i in 0..n { total += x[i] }
+        return total
+    }
+    if n <= SER_PAIRWISE_BLOCK {
+        let r0 = x[0]
+        let r1 = x[1]
+        let r2 = x[2]
+        let r3 = x[3]
+        let r4 = x[4]
+        let r5 = x[5]
+        let r6 = x[6]
+        let r7 = x[7]
+        let i = SER_PAIRWISE_UNROLL
+        while i < n - n % SER_PAIRWISE_UNROLL {
+            r0 += x[i]
+            r1 += x[i + 1]
+            r2 += x[i + 2]
+            r3 += x[i + 3]
+            r4 += x[i + 4]
+            r5 += x[i + 5]
+            r6 += x[i + 6]
+            r7 += x[i + 7]
+            i += SER_PAIRWISE_UNROLL
+        }
+        let total = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))
+        while i < n {
+            total += x[i]
+            i += 1
+        }
+        return total
+    }
+    let half = n / 2
+    half -= half % SER_PAIRWISE_UNROLL
+    ser_pairwise_sum(x[0..half]) + ser_pairwise_sum(x[half..n])
+}
+
+/// ser_presma is pandas-ta's `presma` seed: the pandas mean of the first `length` values on bar
+/// `length - 1`, missing before it. `length` must be between 1 and `x.len()`.
+pub fn ser_presma(x: [f64], length: u64) -> Vec<f64> {
+    let seeded = x.to_vec()
+    let present: Vec<f64> = Vec.filled(length, 0.0)
+    let count: u64 = 0
+    for i in 0..length {
+        if !is_na(x[i]) {
+            present[i] = x[i]
+            count += 1
+        }
+        seeded[i] = NA
+    }
+    if count > 0 { seeded[length - 1] = ser_pairwise_sum(present) / count.to_f64() }
+    seeded
+}
+
+/// ser_ewm is pandas' `ewm(com=com, adjust=False).mean()` with `ignore_na=False`, including
+/// its shortcut for a value equal to the average and its special case for `com == 1`.
+pub fn ser_ewm(x: [f64], com: f64) -> Vec<f64> {
+    let n = x.len()
+    let out = missing(n)
+    if n == 0 { return out }
+    let alpha = 1.0 / (1.0 + com)
+    let decay = 1.0 - alpha
+    let new_weight = alpha
+    let old_weight: f64 = 1.0
+    let average = x[0]
+    out[0] = average
+    for i in 1..n {
+        let v = x[i]
+        if is_na(average) {
+            if !is_na(v) { average = v }
+            out[i] = average
+            continue
+        }
+        old_weight *= decay
+        if !is_na(v) {
+            if average != v {
+                if com == 1.0 { new_weight = 1.0 - old_weight }
+                average = old_weight * average + new_weight * v
+                average /= old_weight + new_weight
+            }
+            old_weight = 1.0
+        }
+        out[i] = average
+    }
+    out
+}
+
+/// ser_rma is pandas-ta's `rma`: ewm with alpha 1 / length.
+pub fn ser_rma(x: [f64], length: u64) -> Vec<f64> {
+    let alpha = 1.0 / length.to_f64()
+    ser_ewm(x, (1.0 - alpha) / alpha)
+}
+
+/// ser_ema is pandas-ta's `ema`: the `presma` seed, then ewm with span `length`. All values are
+/// missing when `x` is shorter than `length`.
+pub fn ser_ema(x: [f64], length: u64) -> Vec<f64> {
+    let n = x.len()
+    if length == 0 || n < length { return missing(n) }
+    let seeded = ser_presma(x, length)
+    ser_ewm(seeded, (length.to_f64() - 1.0) / 2.0)
+}
+
+/// ser_window_sum adds every window of `length` values on its own, as a numpy convolution with
+/// a flat kernel does, after scaling each value by `weight`. The first `length - 1` values are
+/// missing.
+pub fn ser_window_sum(x: [f64], length: u64, weight: f64) -> Vec<f64> {
+    let n = x.len()
+    let out = missing(n)
+    if length == 0 || n < length { return out }
+    for i in length - 1..n {
+        let total = 0.0
+        for j in i + 1 - length..i + 1 { total += x[j] * weight }
+        out[i] = total
+    }
+    out
+}
+
+/// ser_convolve_mean is pandas-ta's `sma`: each window convolved with a kernel of 1 / length.
+pub fn ser_convolve_mean(x: [f64], length: u64) -> Vec<f64> {
+    if length == 0 { return missing(x.len()) }
+    ser_window_sum(x, length, 1.0 / length.to_f64())
+}
+
+/// ser_finite_or_na turns infinities into missing values, as pandas does before rolling.
+priv fn ser_finite_or_na(x: f64) -> f64 {
+    if std.f64.is_infinite(x) { NA } else { x }
+}
+
+/// ser_window_start is the first index of the window of `length` values that ends on bar `i`.
+priv fn ser_window_start(i: u64, length: u64) -> u64 {
+    if i + 1 > length { i + 1 - length } else { 0 }
+}
+
+/// SerKahan is the state of one pandas rolling sum.
+@derive(Copy)
+priv struct SerKahan {
+    total: f64 = 0.0,
+    added: f64 = 0.0,
+    removed: f64 = 0.0,
+    count: u64 = 0,
+    negatives: u64 = 0,
+    previous: f64 = 0.0,
+    repeats: u64 = 0,
+}
+
+priv fn SerKahan.add(mut s: SerKahan, v: f64) {
+    if is_na(v) { return }
+    s.count += 1
+    let y = v - s.added
+    let t = s.total + y
+    s.added = t - s.total - y
+    s.total = t
+    if v < 0.0 { s.negatives += 1 }
+    if v == s.previous { s.repeats += 1 } else { s.repeats = 1 }
+    s.previous = v
+}
+
+priv fn SerKahan.remove(mut s: SerKahan, v: f64) {
+    if is_na(v) { return }
+    s.count -= 1
+    let y = -v - s.removed
+    let t = s.total + y
+    s.removed = t - s.total - y
+    s.total = t
+    if v < 0.0 { s.negatives -= 1 }
+}
+
+/// ser_rolling runs pandas' rolling sum, or mean when `mean` is set, with `min_periods` equal
+/// to the window.
+priv fn ser_rolling(x: [f64], length: u64, mean: bool) -> Vec<f64> {
+    let n = x.len()
+    let out = missing(n)
+    if length == 0 { return out }
+    let s = SerKahan {}
+    for i in 0..n {
+        let start = ser_window_start(i, length)
+        if i == 0 || start >= i {
+            s = SerKahan { previous: ser_finite_or_na(x[start]) }
+            for j in start..i + 1 { s.add(ser_finite_or_na(x[j])) }
+        } else {
+            for j in ser_window_start(i - 1, length)..start { s.remove(ser_finite_or_na(x[j])) }
+            s.add(ser_finite_or_na(x[i]))
+        }
+        if s.count < length { continue }
+        if !mean {
+            out[i] = if s.repeats >= s.count { s.previous * s.count.to_f64() } else { s.total }
+            continue
+        }
+        let result = s.total / s.count.to_f64()
+        if s.repeats >= s.count {
+            result = s.previous
+        } else if s.negatives == 0 && result < 0.0 {
+            result = 0.0
+        } else if s.negatives == s.count && result > 0.0 {
+            result = 0.0
+        }
+        out[i] = result
+    }
+    out
+}
+
+/// ser_rolling_sum is pandas `rolling(length).sum()`.
+pub fn ser_rolling_sum(x: [f64], length: u64) -> Vec<f64> { ser_rolling(x, length, false) }
+
+/// ser_rolling_mean is pandas `rolling(length).mean()`.
+pub fn ser_rolling_mean(x: [f64], length: u64) -> Vec<f64> { ser_rolling(x, length, true) }
+
+/// SerWelford is the state of one pandas rolling variance.
+@derive(Copy)
+priv struct SerWelford {
+    count: f64 = 0.0,
+    mean: f64 = 0.0,
+    squares: f64 = 0.0,
+    added: f64 = 0.0,
+    removed: f64 = 0.0,
+    unstable: bool = false,
+}
+
+priv fn SerWelford.add(mut s: SerWelford, v: f64) {
+    if is_na(v) { return }
+    let previous_squares = s.squares
+    s.count += 1.0
+    let previous_mean = s.mean - s.added
+    let y = v - s.added
+    let t = y - s.mean
+    s.added = t + s.mean - y
+    s.mean = s.mean + t / s.count
+    s.squares = s.squares + (v - previous_mean) * (v - s.mean)
+    if previous_squares * SER_INV_COND_TOL > s.squares { s.unstable = true }
+}
+
+priv fn SerWelford.remove(mut s: SerWelford, v: f64) {
+    if is_na(v) { return }
+    let previous_squares = s.squares
+    s.count -= 1.0
+    if s.count == 0.0 {
+        s.mean = 0.0
+        s.squares = 0.0
+        s.unstable = false
+        return
+    }
+    let previous_mean = s.mean - s.removed
+    let y = v - s.removed
+    let t = y - s.mean
+    s.removed = t + s.mean - y
+    s.mean = s.mean - t / s.count
+    s.squares = s.squares - (v - previous_mean) * (v - s.mean)
+    if previous_squares * SER_INV_COND_TOL > s.squares { s.unstable = true }
+}
+
+/// ser_rolling_var is pandas `rolling(length).var(ddof)`.
+pub fn ser_rolling_var(x: [f64], length: u64, ddof: u64) -> Vec<f64> {
+    let n = x.len()
+    let out = missing(n)
+    if length == 0 { return out }
+    let degrees = ddof.to_f64()
+    let s = SerWelford {}
+    for i in 0..n {
+        let start = ser_window_start(i, length)
+        let recompute = i == 0 || start >= i
+        if !recompute {
+            for j in ser_window_start(i - 1, length)..start { s.remove(ser_finite_or_na(x[j])) }
+            s.add(ser_finite_or_na(x[i]))
+        }
+        if recompute || s.unstable {
+            s = SerWelford {}
+            for j in start..i + 1 { s.add(ser_finite_or_na(x[j])) }
+            s.unstable = false
+        }
+        if s.count >= length.to_f64() && s.count > degrees { out[i] = s.squares / (s.count - degrees) }
+    }
+    out
+}
+
+/// ser_rolling_extreme is pandas `rolling(length).max()`, or `.min()` when `largest` is false,
+/// for a series without missing values.
+priv fn ser_rolling_extreme(x: [f64], length: u64, largest: bool) -> Vec<f64> {
+    let n = x.len()
+    let out = missing(n)
+    if length == 0 { return out }
+    let queue: Vec<u64> = Vec.with_capacity<u64>(n)
+    let head: u64 = 0
+    for i in 0..n {
+        let v = x[i]
+        while queue.len() > head {
+            let last = x[queue[queue.len() - 1]]
+            let beaten = if largest { last <= v } else { last >= v }
+            if !beaten { break }
+            queue.pop() ?? 0
+        }
+        queue.push(i)
+        if queue[head] < ser_window_start(i, length) { head += 1 }
+        if i + 1 >= length { out[i] = x[queue[head]] }
+    }
+    out
+}
+
+/// ser_rolling_max is pandas `rolling(length).max()`.
+pub fn ser_rolling_max(x: [f64], length: u64) -> Vec<f64> { ser_rolling_extreme(x, length, true) }
+
+/// ser_rolling_min is pandas `rolling(length).min()`.
+pub fn ser_rolling_min(x: [f64], length: u64) -> Vec<f64> { ser_rolling_extreme(x, length, false) }
+
+/// ser_non_zero_range is pandas-ta's `non_zero_range`: `x - y`, with machine epsilon added to
+/// every element when any element is zero.
+pub fn ser_non_zero_range(x: [f64], y: [f64]) -> Vec<f64> {
+    let n = x.len()
+    let out = Vec.with_capacity<f64>(n)
+    let has_zero = false
+    for i in 0..n {
+        let d = x[i] - y[i]
+        if d == 0.0 { has_zero = true }
+        out.push(d)
+    }
+    if has_zero {
+        for i in 0..n { out[i] += std.f64.EPSILON }
+    }
+    out
+}
+
+test "pairwise sum keeps every element" {
+    let x: Vec<f64> = Vec.filled(300, 0.5)
+    assert ser_pairwise_sum(x) == 150.0
+}
+
+test "rolling sum and mean of a repeated value are exact" {
+    let x: Vec<f64> = [5.0, 0.1, 0.1, 0.1]
+    assert ser_rolling_mean(x, 3)[3] == 0.1
+    assert ser_rolling_sum(x, 3)[3] == 0.1 * 3.0
+}
+
+test "rolling variance of a constant window is zero" {
+    let x: Vec<f64> = [1.0, 7.0, 7.0, 7.0]
+    let v = ser_rolling_var(x, 3, 0)
+    assert is_na(v[1]) && v[3] == 0.0
+}
+
+test "rolling extremes follow the window" {
+    let x: Vec<f64> = [3.0, 1.0, 2.0, 0.5]
+    let high = ser_rolling_max(x, 2)
+    let low = ser_rolling_min(x, 3)
+    assert is_na(high[0]) && high[1] == 3.0 && high[2] == 2.0 && high[3] == 2.0
+    assert is_na(low[1]) && low[2] == 1.0 && low[3] == 0.5
+}

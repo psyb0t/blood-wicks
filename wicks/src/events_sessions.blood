@@ -1,0 +1,90 @@
+namespace wicks
+
+priv const EV_DEFAULT_SESSION: str = "London"
+priv const EV_CUSTOM_SESSION: str = "Custom"
+priv const EV_MINUTES_PER_HOUR: i64 = 60
+
+/// EvWindow is a session's first and last minute of the UTC day, both inside it. A start at or
+/// after the end wraps over midnight.
+@derive(Copy)
+priv struct EvWindow {
+    start: i64
+    end: i64
+}
+
+priv fn ev_window(start_hour: i64, end_hour: i64) -> EvWindow {
+    EvWindow { start: start_hour * EV_MINUTES_PER_HOUR, end: end_hour * EV_MINUTES_PER_HOUR }
+}
+
+/// ev_minute reads "HH:MM" as a minute of the day. Validation has already refused other text.
+priv fn ev_minute(text: str) -> i64 {
+    let parts = text.split(":")
+    let minute: i64 = 0
+    for part in parts {
+        let value: u64 = std.num.parse_u64(part) catch {
+            std.Malformed { .. } => 0,
+            std.Overflow { .. } => 0,
+        }
+        minute = minute * EV_MINUTES_PER_HOUR + value.to_i64()
+    }
+    minute
+}
+
+/// ev_session_window is smartmoneyconcepts' table of session hours.
+priv fn ev_session_window(session: str, params: std.json.Value) -> EvWindow {
+    if session == EV_CUSTOM_SESSION {
+        return EvWindow {
+            start: ev_minute(param_str(params, ["startTime", "start_time"], "")),
+            end: ev_minute(param_str(params, ["endTime", "end_time"], "")),
+        }
+    }
+    match session {
+        "Sydney" => ev_window(21, 6),
+        "Tokyo" => ev_window(0, 9),
+        "New York" => ev_window(13, 22),
+        "Asian kill zone" => ev_window(0, 4),
+        "London open kill zone" => ev_window(6, 9),
+        "New York kill zone" => ev_window(11, 14),
+        "london close kill zone" => ev_window(14, 16),
+        _ => ev_window(7, 16),
+    }
+}
+
+priv fn ev_in_window(window: EvWindow, minute: i64) -> bool {
+    if window.start < window.end { return window.start <= minute && minute <= window.end }
+    window.start <= minute || minute <= window.end
+}
+
+/// sessions writes one event per bar: whether it is in the session, and the running high and
+/// low of the current run of session bars (0 outside it). The library keeps both in float32.
+priv fn sessions(b: Bars, params: std.json.Value, mut w: JsonWriter) {
+    let session = param_str(params, ["session"], EV_DEFAULT_SESSION)
+    let window = ev_session_window(session, params)
+    let high: f64 = 0.0
+    let low: f64 = 0.0
+    w.begin_array()
+    for i in 0..b.len() {
+        let minute = b.time[i] % EV_SECONDS_PER_DAY / EV_SECONDS_PER_MINUTE
+        let active = ev_in_window(window, minute)
+        if active {
+            high = std.f64.max(b.high[i], high).to_f32().to_f64()
+            let floor = if low != 0.0 { low } else { std.f64.INFINITY }
+            low = std.f64.min(b.low[i], floor).to_f32().to_f64()
+        } else {
+            high = 0.0
+            low = 0.0
+        }
+        ev_begin_event(mut w, b, i)
+        ev_field(mut w, "Active", if active { 1.0 } else { 0.0 })
+        ev_field(mut w, "High", high)
+        ev_field(mut w, "Low", low)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+test "a session that wraps midnight holds both sides" {
+    let sydney = EvWindow { start: ev_minute("21:00"), end: ev_minute("06:00") }
+    assert ev_in_window(sydney, ev_minute("23:59")) && ev_in_window(sydney, ev_minute("06:00"))
+    assert !ev_in_window(sydney, ev_minute("06:01")) && !ev_in_window(sydney, ev_minute("20:59"))
+}
