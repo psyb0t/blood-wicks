@@ -1,6 +1,6 @@
 ---
 title: "Configuration"
-description: "The environment variables blood-wicks reads (HOST, PORT, LOG_LEVEL, MAX_BARS, MIN_BARS and WORKERS), their defaults and what each one changes."
+description: "The environment variables blood-wicks reads (HOST, PORT, LOG_LEVEL, MAX_BARS, MIN_BARS, WORKERS and HEALTHCHECK_REQUIRE_TCP), their defaults and what each one changes."
 ---
 
 # Configuration
@@ -15,6 +15,7 @@ description: "The environment variables blood-wicks reads (HOST, PORT, LOG_LEVEL
 | `MAX_BARS` | `5000` | The most bars one request may carry. A larger request gets HTTP 413 (over MCP, an error result). It also sets the request body limit |
 | `MIN_BARS` | `50` | The minimum bars for every SMC output and every summary. Series indicators work out their own minimum from their parameters. The command-line tool reads it too |
 | `WORKERS` | `2` | Threads that accept and compute requests. Values below 1 mean 1, and the count is capped at the number of available CPUs |
+| `HEALTHCHECK_REQUIRE_TCP` | empty | Comma-separated `ipv4:port` addresses for `wicks healthcheck`. When set, at least one of them must accept a TCP connection too. See [the healthcheck](./cli.md#healthcheck). The server ignores it |
 
 A value that is not a valid integer is ignored and the default applies, without a warning.
 

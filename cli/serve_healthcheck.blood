@@ -1,9 +1,92 @@
 namespace wicks_cli
 
-/// healthcheck asks the server on 127.0.0.1:$PORT for /health. It prints nothing and returns 0
-/// on HTTP 200; otherwise it writes one line to stderr and returns 1.
+priv const ENV_HEALTHCHECK_REQUIRE_TCP: str = "HEALTHCHECK_REQUIRE_TCP"
+/// SERVE_REQUIRE_TCP_TIMEOUT_SECONDS is how long each HEALTHCHECK_REQUIRE_TCP address gets to
+/// accept a connection. The addresses are tried one after another.
+priv const SERVE_REQUIRE_TCP_TIMEOUT_SECONDS: i64 = 1
+priv const SERVE_REQUIRE_TCP_SEPARATOR: str = ","
+priv const SERVE_REQUIRE_TCP_PORT_SEPARATOR: str = ":"
+
+/// healthcheck asks the server on 127.0.0.1:$PORT for /health. When HEALTHCHECK_REQUIRE_TCP lists
+/// addresses, at least one of them must also accept a TCP connection. It prints nothing and
+/// returns 0 when both hold; otherwise it writes one line to stderr and returns 1.
 pub fn healthcheck(args: [str]) -> u8
     needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let _ = args
-    aichteeteapee.serbewr.healthcheck(serve_port(), PATH_HEALTH)
+    let status = aichteeteapee.serbewr.healthcheck(serve_port(), PATH_HEALTH)
+    if status != 0 { return status }
+    let required = serve_env(ENV_HEALTHCHECK_REQUIRE_TCP)
+    if required.is_empty() { return 0 }
+    let reason = serve_require_tcp(required)
+    if reason.is_empty() { return 0 }
+    std.sys.Stdio.eprintln("healthcheck: $ENV_HEALTHCHECK_REQUIRE_TCP=$required: $reason")
+    1
+}
+
+/// serve_require_tcp returns "" when one address of the comma-separated `ipv4:port` list accepts
+/// a TCP connection, and otherwise why the check failed. It stops at the first address that
+/// answers, and it refuses the whole list when one entry is not an IPv4 address and port.
+priv fn serve_require_tcp(list: str) -> str needs { std.sys.Net } {
+    let addrs: Vec<std.sys.SocketAddr> = []
+    let invalid = serve_parse_tcp_list(list, mut addrs)
+    if !invalid.is_empty() { return invalid }
+    let timeout = std.os.Timespec { sec: SERVE_REQUIRE_TCP_TIMEOUT_SECONDS, nsec: 0 }
+    for addr in addrs {
+        let fd = std.sys.Net.connect(addr, .Some(timeout)) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        std.sys.Net.close_quiet(move fd)
+        return ""
+    }
+    "no address accepted a connection"
+}
+
+/// serve_parse_tcp_list appends the addresses of the comma-separated `ipv4:port` list to `addrs`
+/// and returns "", or returns why the list is unusable: an entry that is not an IPv4 address and
+/// port, or no entry at all.
+priv fn serve_parse_tcp_list(list: str, mut addrs: Vec<std.sys.SocketAddr>) -> str {
+    for raw in list.split(SERVE_REQUIRE_TCP_SEPARATOR) {
+        let entry = raw.trim()
+        if entry.is_empty() { continue }
+        let .Some(addr) = serve_parse_tcp_addr(entry) else { return "$entry is not an IPv4 address and port" }
+        addrs.push(addr)
+    }
+    if addrs.is_empty() { return "no address listed" }
+    ""
+}
+
+/// serve_parse_tcp_addr reads `a.b.c.d:port`. A port of 0 or a host that is not an IPv4 address
+/// gives None.
+priv fn serve_parse_tcp_addr(entry: str) -> Option<std.sys.SocketAddr> {
+    let parts = std.text.rsplit_once(entry, SERVE_REQUIRE_TCP_PORT_SEPARATOR) catch { NotFound => return .None }
+    let ip = std.sys.Ipv4Addr.parse(parts.before) catch { std.Malformed { .. } => return .None }
+    let port = std.num.parse_u16(parts.after) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if port == 0 { return .None }
+    .Some(std.sys.SocketAddr.v4(ip, port))
+}
+
+test "serve_parse_tcp_addr reads an IPv4 address and port" {
+    assert(serve_parse_tcp_addr("20.20.20.1:445").is_some())
+    assert(serve_parse_tcp_addr("127.0.0.1:8000").is_some())
+}
+
+test "serve_parse_tcp_addr refuses hosts, missing ports and port 0" {
+    assert(serve_parse_tcp_addr("localhost:445").is_none())
+    assert(serve_parse_tcp_addr("20.20.20.1").is_none())
+    assert(serve_parse_tcp_addr("20.20.20.1:0").is_none())
+    assert(serve_parse_tcp_addr("20.20.20.1:70000").is_none())
+    assert(serve_parse_tcp_addr("20.20.20.1:").is_none())
+}
+
+test "serve_parse_tcp_list reads every entry and refuses a malformed list" {
+    let addrs: Vec<std.sys.SocketAddr> = []
+    assert(serve_parse_tcp_list(" 20.20.20.1:445, 20.20.20.1:139 ,", mut addrs) == "")
+    assert(addrs.len() == 2)
+    let bad: Vec<std.sys.SocketAddr> = []
+    assert(serve_parse_tcp_list("20.20.20.1:445,bogus", mut bad) == "bogus is not an IPv4 address and port")
+    let empty: Vec<std.sys.SocketAddr> = []
+    assert(serve_parse_tcp_list(" , ", mut empty) == "no address listed")
 }

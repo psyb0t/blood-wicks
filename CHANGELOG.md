@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.0 (2027-01-02)
+
+### Added
+
+- `HEALTHCHECK_REQUIRE_TCP`, a comma-separated list of `ipv4:port` addresses for `wicks healthcheck`. When it is set, the healthcheck also fails unless at least one of those addresses accepts a TCP connection, tried in order with one second each. A container that shares another container's network can list ports the other container listens on, so its healthcheck fails once the two no longer share a network, for example after the other container is recreated. The server ignores the setting, and the healthcheck behaves as before when it is unset.
+
+### Fixed
+
+- The README gives the current number of REST and MCP parity cases, 192.
+
 ## v0.1.1 (2027-01-01)
 
 The first published release. The v0.1.0 tag exists, but its release pipeline stopped at the output parity check, so no image, package or registry entry was published for it. v0.1.1 has the same server, library and outputs as v0.1.0.

@@ -22,12 +22,13 @@ blood-wicks is a port of [wickworks](https://github.com/psyb0t/docker-wickworks)
 | `HOST` and `PORT` | Fixed in the image | Read from the environment |
 | First SMC request | Slow while numba compiles | No warm-up |
 | `DISABLE_SMC_FAST` | Turns off the numba code | Does not exist |
+| Healthcheck | Asks `/health` only | [`wicks healthcheck`](./cli.md#healthcheck), which can also require other addresses to answer with `HEALTHCHECK_REQUIRE_TCP` |
 
 ## Parity checks
 
 The repository runs wickworks v0.9.0 next to blood-wicks and compares them on seven sets of bars. Six are real market data (EURUSD, BTCUSD, US500, XAUUSD and BTCUSDT) and one is a copy of a EURUSD set with a flat stretch added, to exercise bars with no range.
 
-| Check | What it compares | Result for 0.1.1 |
+| Check | What it compares | Result for 0.2.0 |
 | --- | --- | --- |
 | Outputs | Every indicator case on every bar set, with numbers within a relative tolerance of 1e-9, or within 1e-15 for values below 1e-6 | 2079 checks, 0 failed |
 | Errors | Refused requests and the minimum bar counts | 546 cases and 144 bar requirements, 0 failed |

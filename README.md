@@ -85,7 +85,7 @@ The request above shows one bar to keep it short. Send enough bars for what you 
 
 ## How it compares with wickworks
 
-Outputs are checked against wickworks v0.9.0 on real market bars: 2079 output checks, 546 refused requests and 150 REST and MCP cases, none failing. In a rough benchmark on one busy machine (5000 bars with RSI, MACD and EMA, 2 workers each), the server answered about 220 requests per second against 13.5 for wickworks with one client, and about 406 against 24 with four. The [compatibility page](https://psyb0t.github.io/blood-wicks/compatibility/) lists every difference.
+Outputs are checked against wickworks v0.9.0 on real market bars: 2079 output checks, 546 refused requests and 192 REST and MCP cases, none failing. In a rough benchmark on one busy machine (5000 bars with RSI, MACD and EMA, 2 workers each), the server answered about 220 requests per second against 13.5 for wickworks with one client, and about 406 against 24 with four. The [compatibility page](https://psyb0t.github.io/blood-wicks/compatibility/) lists every difference.
 
 ## MCP and agents
 

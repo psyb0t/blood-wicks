@@ -104,6 +104,12 @@ wicks healthcheck
 
 Calls `GET /health` on `127.0.0.1` at `PORT`. It prints nothing and exits 0 when the server answers, or prints one line to stderr and exits 1. The Docker image uses it as its `HEALTHCHECK`.
 
+When `HEALTHCHECK_REQUIRE_TCP` lists addresses, the server answering is not enough: at least one of them must also accept a TCP connection. It tries them in order, gives each one second, and stops at the first that answers. A malformed entry fails the check. This is for a container that shares another container's network (`network_mode: service:<name>` in Compose): list ports the other container listens on, and the check fails once the two no longer share a network, which happens when the other container is recreated and this one keeps running.
+
+```bash
+HEALTHCHECK_REQUIRE_TCP=10.0.0.1:445,10.0.0.1:5900 wicks healthcheck
+```
+
 ## Errors and exit codes
 
 | Code | Meaning |

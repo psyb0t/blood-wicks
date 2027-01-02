@@ -23,7 +23,7 @@ The server also does not check the `Host` header, so it works behind any hostnam
 
 ## What it can reach and store
 
-- **No outbound network.** The server never fetches market data or calls another service. It computes on the bars in the request and returns numbers. `wicks healthcheck` connects only to `127.0.0.1`.
+- **No outbound network.** The server never fetches market data or calls another service. It computes on the bars in the request and returns numbers. `wicks healthcheck` connects to `127.0.0.1`, and to the addresses in `HEALTHCHECK_REQUIRE_TCP` when you set it. It opens a connection to each, sends nothing and closes it.
 - **No storage.** The server writes no files and keeps nothing between requests.
 - **Logs.** One line per request with method, path (without the query string), status and duration. Bodies and headers are never logged.
 - **Files.** `wicks compute` reads the files you name and writes only to stdout and stderr.
